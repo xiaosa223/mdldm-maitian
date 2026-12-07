@@ -31,14 +31,28 @@ import { publishTransport } from './targets.mjs';
 import { assertDomestic, domesticErrors } from './publish-content.mjs';
 import { androidStep, androidJournal } from './android/hub.mjs';
 import { phone, PhoneError } from './android/adb.mjs';
+import { publicationManifest, MANAGED } from './publish-manifest.mjs';
+import { publicationAttempt, assertPublicationAvailable, recordPublicationIntent, observePublication, PublicationHeld } from './publish-ledger.mjs';
+import { bilibiliPrimary, BILIBILI_HOME, readBilibiliAccount, readBilibiliDraft, checkBilibiliDraft, readBilibiliPublic, videoId } from './bilibili-draft.mjs';
+import { publicationPhase } from './publication-receipt.mjs';
+import { androidAccount } from './android/flow.mjs';
 import { handoff } from './android/materials.mjs';
 
 const isAndroid = id => publishTransport(config, id) === 'android';
 const chromeIds = ids => ids.filter(id => !isAndroid(id));
-const xhsAndroidRecorded = eid => {
-  const journal = androidJournal(eid, 'xhs');
-  return !!(journal?.sent || journal?.post?.publishedAt);
+const androidRecorded = (eid, id = 'xhs') => {
+  const journal = androidJournal(eid, id);
+  return !!(journal?.sent || journal?.post || publicationAttempt(eid, id) && publishTransport(config, id) === 'android');
 };
+const xhsAndroidRecorded = androidRecorded;
+function browserPublication(ep, pj, id, target) {
+  const account = id === 'bilibili' ? target.uid : androidAccount(config.android, id);
+  return publicationManifest(ep.dir, pj, id, id === 'xhs' ? account.id : account.toLowerCase(), {
+    chromePort: target?.chromePort || config.chromePort || 9333,
+    chromeProfile: target?.chromeProfile || config.chromeProfile || null,
+    plugin: pluginInfo().version || null,
+  });
+}
 const xChromeReady = eid => `x-chrome-ready:${eid}`;
 // 出错时附一次交流群和教程入口；每天最多一次，不刷屏（config.learnLinks = false 关掉）
 function helpTip() {
@@ -73,6 +87,15 @@ function bjTime(v) {
   return `${m[1]}-${p2(m[2])}-${p2(m[3])} ${p2(m[4])}:${m[5]}:${m[6] || '00'}`;
 }
 // 每家平台各自记一份真实发布时间，取链接时顺手写回工程与快照
+const normalizedPlatformTime = value => {
+  if (typeof value === 'string' && /T.*(?:Z|[+-]\d{2}:?\d{2})$/i.test(value)) {
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) ? new Date(ms).toISOString() : '';
+  }
+  const stamp = bjTime(value);
+  const ms = Date.parse(stamp.replace(' ', 'T') + '+08:00');
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : '';
+};
 const projectOf = (ep, pj) => ({ dir: path.relative(config.rootPath, ep.dir), data: pj });
 // 停用的平台：config.disabled（系统页里开关）。从登录、体检、保活、发布、采粉丝里都去掉
 // 每次现读 config.disabled：网页「系统 → 平台」改的是同一个 config 对象，守护进程不用重启就生效
@@ -90,7 +113,7 @@ function table(eid) {
   return getTasks(eid).map(t => `${NAMES[t.platform] || t.platform}：${STATE_CN[t.state] || t.state}${t.detail ? `（${t.detail.slice(0, 80)}）` : ''}${t.url ? ` ${t.url}` : ''}`).join('\n');
 }
 
-async function runBatch(ep, pj, batch) {
+async function runBatch(ep, pj, batch, { bilibiliDraft = false } = {}) {
   assertDomestic(pj, ep.dir, batch);
   log(ep.id, batch.join(','), 'start-batch', drv.mode);
   const last = {};
@@ -106,13 +129,73 @@ async function runBatch(ep, pj, batch) {
       }
     }
   };
-  await drv.runBatch(projectOf(ep, pj), batch, onState, () => notify(`⚠️ ${ep.name}\n浏览器 2 分钟没响应，可能有弹窗卡住了，请看一眼`));
+  await drv.runBatch({ ...projectOf(ep, pj), ...(bilibiliDraft ? { bilibiliDraft } : {}) }, batch, onState, () => notify(`⚠️ ${ep.name}\n浏览器 2 分钟没响应，可能有弹窗卡住了，请看一眼`));
   return last;
+}
+
+async function bilibiliDraft(ep, pj, target, held) {
+  const accountLock = holdPublishLock(`bilibili-draft:${target.uid}`);
+  try {
+    const publication = browserPublication(ep, pj, 'bilibili', target);
+    assertPublicationAvailable(ep.id, publication);
+    const manifest = publication.manifest;
+    if (manifest.media.filter(m => m.role === 'video').length !== 1 || manifest.media.filter(m => m.role === 'cover').length > 1) {
+      throw new Error('B站当前填稿适配器只支持单 P 和单主封面');
+    }
+    await drv.withBilibiliBrowser(target, async () => {
+      const uid = await drv.withTab(BILIBILI_HOME, tab => drv.evaluate(tab, readBilibiliAccount), { wait: 2500 });
+      if (uid !== target.uid) throw new Error('专用 Chrome 登录信息不足或与配置的 B站投稿 UID 不符');
+      const done = await runBatch(ep, pj, ['bilibili'], { bilibiliDraft: true });
+      if (done.bilibili?.state !== 'filled') throw new Error('B站插件未完成填稿');
+      const rendered = await drv.evaluate(done.bilibili.tabId, readBilibiliDraft);
+      checkBilibiliDraft(publication, rendered);
+      const live = browserPublication(ep, loadProject(ep.dir), 'bilibili', target);
+      if (live.hash !== publication.hash) throw new Error('B站工程或填稿配置已变化，重新核对草稿');
+      const image = await drv.screenshot(done.bilibili.tabId);
+      const archive = path.join(ep.dir, '发布档案');
+      fs.mkdirSync(archive, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(path.join(archive, 'bilibili.jpg'), image, { mode: 0o600 });
+      held.touch();
+      accountLock.touch();
+      recordPublicationIntent(ep.id, publication, 'chrome', 'handed_off');
+      const detail = '主 UID、稿件字段和上传完成已回读。由 owner 核对封面与声明并手动投稿';
+      setTask(ep.id, 'bilibili', 'handed_off', detail);
+      console.log(JSON.stringify(handoff(ep.dir, pj, 'bilibili', 'draft', detail)));
+    });
+  } finally { accountLock.release(); }
+}
+
+async function bilibiliReceipt(ep, pj) {
+  const target = bilibiliPrimary(config);
+  const attempt = publicationAttempt(ep.id, 'bilibili');
+  const proof = attempt && JSON.parse(attempt.manifest);
+  const prior = getTask(ep.id, 'bilibili');
+  if (attempt && attempt.account !== target.uid) return null;
+  return drv.withBilibiliBrowser(target, async () => {
+    const uid = await drv.withTab(BILIBILI_HOME, tab => drv.evaluate(tab, readBilibiliAccount), { wait: 2500 });
+    if (uid !== target.uid) return null;
+    const lookup = proof ? { ...pj, platforms: { ...pj.platforms, bilibili: { ...pj.platforms.bilibili, title: proof.fields.title } } } : pj;
+    const detail = (await drv.links(projectOf(ep, lookup), ['bilibili']))?.bilibili;
+    const id = videoId(detail?.url);
+    if (!id || (attempt?.platform_id && attempt.platform_id !== id)) return null;
+    const time = Date.parse(normalizedPlatformTime(detail.time));
+    if (attempt && (!Number.isFinite(time) || time < Date.parse(attempt.created_at) - 1000)) return null;
+    if (!attempt && prior?.url !== detail.url) return null;
+    const phase = publicationPhase('bilibili', detail);
+    if (phase !== 'verification_pending') return { ...detail, id };
+    const publicPage = await drv.withGuestPage(`https://www.bilibili.com/video/${id}`, tab => drv.evaluate(tab, readBilibiliPublic));
+    const fields = proof?.fields ?? pj.platforms.bilibili;
+    if (!publicPage || !publicPage.playable || publicPage.uid !== target.uid || videoId(publicPage.url) !== id ||
+        publicPage.title !== fields.title || publicPage.desc !== fields.desc) return { ...detail, id };
+    const publicTime = normalizedPlatformTime(publicPage.time);
+    if (!publicTime || Math.abs(Date.parse(publicTime) - time) >= 60_000) return { ...detail, id };
+    return { ...detail, id, time: publicTime, publicEvidence: 'bilibili:guest-player+creator-record' };
+  });
 }
 
 // 批次跑完后：自动平台回读核对并提交，手动平台交给你自己点
 async function after(ep, pj, id, res) {
-  if (!canPublish(id)) return;
+  if (!canPublish(id) || id === 'bilibili') return;
   const p = pj.platforms[id];
   if (res.state !== 'filled') return;
   // 存档：提交前把填好的页面截一张图
@@ -124,15 +207,17 @@ async function after(ep, pj, id, res) {
     }
     // 知乎和国内平台一样只填写。没写进 config.manual 也不走自动提交，避免误点发布。
     if (id === 'x') {
+      recordPublicationIntent(ep.id, browserPublication(ep, pj, id), 'chrome', 'handed_off');
       setMeta(xChromeReady(ep.id), JSON.stringify({ at: Date.now(), text: p.text }));
       setTask(ep.id, id, 'awaiting_user', '请核对 X 账号、正文和排期后人工决定是否发布，随后从本人主页取证');
       console.log(JSON.stringify(handoff(ep.dir, pj, id, 'draft', 'X Chrome 编辑页等待人工处理')));
       return;
     }
-    if (['bilibili', 'xhs', 'zhihu'].includes(id) || config.manual?.includes(id)) {
+    if (['xhs', 'zhihu'].includes(id) || config.manual?.includes(id)) {
       const detail = pj.schedule ? '核对排期后由 owner 点「定时发布」' : '核对后由 owner 点发布';
+      if (id === 'xhs') recordPublicationIntent(ep.id, browserPublication(ep, pj, id), 'chrome', 'handed_off');
       setTask(ep.id, id, 'awaiting_user', detail);
-      if (id === 'bilibili' || id === 'xhs') console.log(JSON.stringify(handoff(ep.dir, pj, id, 'draft', detail)));
+      if (id === 'xhs') console.log(JSON.stringify(handoff(ep.dir, pj, id, 'draft', detail)));
       return;
     }
     if (id === 'zsz') {
@@ -223,12 +308,24 @@ async function run() {
     }
     throw refuse(`校验没通过：\n${bad.join('\n')}`);
   }
-  const v = await validateProject(dir, candidates.filter(id => !DISABLED.has(id)));
+  let bilibiliTarget, bilibiliBlock;
+  if (candidates.includes('bilibili') && !DISABLED.has('bilibili') && !pj.platforms.bilibili.skip) {
+    try {
+      bilibiliTarget = bilibiliPrimary(config);
+      const validation = await validateProject(dir, ['bilibili']);
+      if (!validation.ok) throw new Error(validation.errors.join('；'));
+    } catch (error) { bilibiliBlock = error.message; }
+  }
+  const v = await validateProject(dir, candidates.filter(id => !DISABLED.has(id) && id !== 'bilibili'));
   if (!v.ok) {
     for (const id of candidates.filter(id => isAndroid(id) || id === 'bilibili' || id === 'xhs')) {
       console.log(JSON.stringify(handoff(dir, pj, id, 'validation', v.errors.join('；'))));
     }
     throw refuse(`校验没通过：\n${v.text.slice(-800)}`);
+  }
+  if (bilibiliBlock && candidates.every(id => id === 'bilibili' || DISABLED.has(id) || pj.platforms[id].skip)) {
+    console.log(JSON.stringify(handoff(dir, pj, 'bilibili', 'bilibili-draft', bilibiliBlock)));
+    throw refuse(bilibiliBlock);
   }
   let lockLost = null;
   const held = holdPublishLock(ep.id, { onLost(e) { lockLost = e; } });
@@ -252,7 +349,8 @@ async function run() {
 
   const locked = todo.filter(id => {
     const state = getTask(ep.id, id)?.state;
-    return id === 'xhs' && xhsAndroidRecorded(ep.id)
+    return MANAGED.includes(id) && (publicationAttempt(ep.id, id) || id !== 'bilibili' && androidRecorded(ep.id, id))
+      || MANAGED.includes(id) && ['published', 'scheduled', 'reviewing', 'processing', 'handed_off', 'verification_pending', 'rejected'].includes(state)
       || state === 'published' && (isAndroid(id) || id === 'x')
       || LOCKED.includes(state) && (!force || isAndroid(id));
   });
@@ -269,7 +367,23 @@ async function run() {
     const r = await androidStep(ep, pj, id);
     console.log(JSON.stringify(r));
   }
-  todo = chromeIds(todo);
+  if (todo.includes('bilibili')) {
+    try {
+      if (bilibiliBlock) throw new Error(bilibiliBlock);
+      if (bilibiliTarget) await bilibiliDraft(ep, pj, bilibiliTarget, held);
+    } catch (error) {
+      if (!(error instanceof PublicationHeld)) setTask(ep.id, 'bilibili', 'failed', error.message);
+      console.log(JSON.stringify(handoff(dir, pj, 'bilibili', error.code || 'bilibili-draft', error.message)));
+    }
+  }
+  todo = chromeIds(todo).filter(id => id !== 'bilibili');
+  for (const id of todo.filter(id => id === 'x' || id === 'xhs')) {
+    try { assertPublicationAvailable(ep.id, browserPublication(ep, pj, id)); }
+    catch (error) {
+      todo = todo.filter(value => value !== id);
+      console.log(JSON.stringify(handoff(dir, pj, id, error.code || 'account', error.message)));
+    }
+  }
   if (!todo.length) { await board({ site: false }); return; }
   await drv.ensure();
   if (await drv.busy()) throw new Error('插件里还有一轮在跑，等它结束或先停掉');
@@ -360,8 +474,8 @@ async function sync(ep, ids, quiet = false) {
   const held = holdPublishLock(ep.id);
   let r = {}, androidPost;
   try {
-    const browser = chromeIds(ids).filter(id => id !== 'x' && (id !== 'xhs' || !xhsAndroidRecorded(ep.id)));
-    for (const id of ids.filter(isAndroid)) {
+    const browser = chromeIds(ids).filter(id => id !== 'x' && id !== 'bilibili' && (id !== 'xhs' || !xhsAndroidRecorded(ep.id)));
+    for (const id of ids.filter(id => isAndroid(id) || ['xhs', 'x'].includes(id) && androidRecorded(ep.id, id))) {
       const task = getTask(ep.id, id);
       const journal = androidJournal(ep.id, id);
       if (!quiet && task?.state !== 'published' && journal?.readyAt) console.log(JSON.stringify(await androidStep(ep, pj, id, { verify: true })));
@@ -370,12 +484,16 @@ async function sync(ep, ids, quiet = false) {
       await drv.ensure();
       r = await drv.links(projectOf(ep, pj), browser);
     }
+    if (ids.includes('bilibili')) {
+      try { const receipt = await bilibiliReceipt(ep, pj); if (receipt) r.bilibili = receipt; }
+      catch (error) { if (!quiet) console.log(JSON.stringify(handoff(ep.dir, pj, 'bilibili', 'verify', error.message))); }
+    }
     androidPost = androidJournal(ep.id, 'xhs')?.post;
     if (ids.includes('xhs') && androidPost?.publishedAt) r.xhs = {
-      status: '已发布', url: androidPost.url, time: androidPost.publishedAt,
+      status: '已发布', id: androidPost.id, url: androidPost.url, time: androidPost.publishedAt, publicEvidence: androidPost.evidence,
       note: getTask(ep.id, 'xhs')?.detail?.replace(/^已发布，/, ''),
     };
-    if (ids.includes('x') && !isAndroid('x') && getTask(ep.id, 'x')?.state !== 'published') {
+    if (ids.includes('x') && !isAndroid('x') && !androidRecorded(ep.id, 'x') && getTask(ep.id, 'x')?.state !== 'published') {
       const ready = JSON.parse(getMeta(xChromeReady(ep.id)) || 'null');
       if (ready?.text === pj.platforms.x.text) {
         try {
@@ -385,18 +503,30 @@ async function sync(ep, ids, quiet = false) {
         } catch { if (!quiet) console.log(JSON.stringify(handoff(ep.dir, pj, 'x', 'verify', '本人主页缺少可核验的具体帖子'))); }
       }
     }
-  } finally { held.release(); }
+  held.touch();
   let touchedPlat = false;
   for (const [id, v] of Object.entries(r)) {
-    const state = /定时|审核|转码/.test(v.status || '') ? 'scheduled' : v.url || /已发布|已上线/.test(v.status || '') ? 'published' : null;
-    const bjt = bjTime(v.time);
-    if (bjt && pj.platforms[id] && /已发布|已上线|定时|审核/.test(v.status || '')) {
-      pj.platforms[id].published_at = bjt;
+    const attempt = publicationAttempt(ep.id, id);
+    if (attempt?.platform_id && v.id && attempt.platform_id !== v.id) continue;
+    const state = publicationPhase(id, v);
+    const normalized = normalizedPlatformTime(v.time);
+    const publicEvidence = state === 'published' ? v.publicEvidence || (!MANAGED.includes(id) && /^(?:已发布|已上线|公开)$/.test(v.status || '') && v.url ? 'platform-link' : null) : null;
+    const publishedAt = publicEvidence && normalized && Date.parse(normalized) <= Date.now() + 30_000 ? normalized : undefined;
+    if (publishedAt && pj.platforms[id]) {
+      pj.platforms[id].published_at = bjTime(publishedAt);
       pj.platforms[id].published_title = (id === 'xhs' && androidPost?.title) || pj.platforms[id].published_title || pj.platforms[id].title || pj.platforms[id].shortTitle || '';
       touchedPlat = true;
     }
     log(ep.id, id, 'links', JSON.stringify(v));
-    if (state) setTask(ep.id, id, state, [v.status, v.note].filter(Boolean).join('，'), { url: v.url || undefined, publishedAt: bjt || undefined, publishedTitle: pj.platforms[id] && pj.platforms[id].published_title });
+    if (state) {
+      observePublication(ep.id, id, state, { id: v.id, url: v.url, time: normalized, publicEvidence });
+      setTask(ep.id, id, state, [v.status, v.note].filter(Boolean).join('，'), {
+        url: state === 'published' || !MANAGED.includes(id) ? v.url || undefined : undefined,
+        publishedAt, publicEvidence: publishedAt ? publicEvidence : undefined,
+        publishedTitle: publishedAt ? pj.platforms[id]?.published_title : undefined,
+        platformPhaseAt: state !== 'published' ? normalized || undefined : undefined,
+      });
+    }
     // 平台实际记录的定时和计划不一致就报警（视频号第 36 期 15:00、第 37 期 22:00、第 4 期 20:00 都被改过）
     if (state === 'scheduled' && pj.schedule && v.time) {
       let t = typeof v.time === 'number' ? v.time : NaN;
@@ -414,7 +544,7 @@ async function sync(ep, ids, quiet = false) {
   const tasks = getTasks(ep.id);
   const records = tasks.map(t => [t.platform, {
     name: NAMES[t.platform], state: STATE_CN[t.state] || t.state, url: t.url || '', detail: t.detail || '',
-    ...(t.platform === 'xhs' && t.state === 'published' && androidPost?.publishedAt ? { publishedAt: androidPost.publishedAt } : {}),
+    ...(t.state === 'published' && t.public_evidence && t.published_at ? { publishedAt: t.published_at } : {}),
   }]);
   try { fs.writeFileSync(path.join(ep.dir, '发布记录.json'), JSON.stringify({ updatedAt: new Date().toISOString(), platforms: Object.fromEntries(records) }, null, 2) + '\n'); } catch (e) { console.error('发布记录没写进 NAS：' + e.message); }
   try {
@@ -429,6 +559,7 @@ async function sync(ep, ids, quiet = false) {
   if (!quiet || now !== before) await notify(`🔗 ${ep.name} 链接和状态\n${now}`);
   if (now !== before) await board({ site: false });
   return now !== before;
+  } finally { held.release(); }
 }
 
 // 采集一期的流量（只采已发布的平台），返回日报文字
@@ -494,7 +625,7 @@ async function doctor(publishPlatforms) {
     let result;
     try { await phone(config.android || {}).preflight(); result = { ok: true }; }
     catch (e) { result = { ok: false, reason: e instanceof PhoneError ? e.message : 'Android 预检失败' }; }
-    for (const id of ids.filter(isAndroid)) r[id] = result;
+    for (const id of ids.filter(id => isAndroid(id) || ['xhs', 'x'].includes(id) && androidRecorded(ep.id, id))) r[id] = result;
   }
   const lines = ids.map(id => `${NAMES[id]}：${r[id]?.ok ? (isAndroid(id) ? '✅ Android 通道可读，账号待截图核对' : '✅ 已登录，上传页正常') : `❌ ${r[id]?.reason || '没有结果'}`}`);
   const bad = ids.filter(id => !(r[id] && r[id].ok));
@@ -622,7 +753,7 @@ async function daemon() {
         if (cs.length === 1 && cs[0].vis === 'published') { setTask(ep.id, 'zsz', 'published', '已上线', { url: SITE.courseUrl(cs[0]) }); await notify(`✅ ${ep.name}\n知识站：已上线`); }
       }
       const waiting = tasks.filter(t => t.state === 'awaiting_user');
-      const unsettled = tasks.filter(t => t.state === 'scheduled' || (t.state === 'published' && !t.url && t.platform !== 'channels'));
+      const unsettled = tasks.filter(t => ['scheduled', 'reviewing', 'processing', 'verification_pending', 'handed_off'].includes(t.state) || (t.state === 'published' && !t.url && t.platform !== 'channels'));
       if (waiting.length && every(`remind:${ep.id}`, 20 * MIN)) {
         const changed = await sync(ep, waiting.map(t => t.platform), true).catch(() => false);
         const still = getTasks(ep.id).filter(t => {
@@ -692,7 +823,7 @@ async function stepAndroidCommand(submit = false) {
   if (submit) {
     const ownFlag = `--authorize-${id}`, otherFlag = id === 'xhs' ? '--authorize-x' : '--authorize-xhs';
     if (!args.includes(ownFlag) || args.includes(otherFlag)) throw refuse(`使用针对本期的 hub submit <id> ${id} ${ownFlag} 并逐步核对截图`);
-    if (['--draft', '--manual', '--verify'].some(flag => args.includes(flag)) || (id === 'xhs' && config.manual?.includes(id))) {
+    if (['--draft', '--manual', '--verify', '--discard-draft'].some(flag => args.includes(flag)) || (id === 'xhs' && config.manual?.includes(id))) {
       throw refuse('当前为草稿、manual 或核验模式，保留人工处理');
     }
   }
@@ -702,7 +833,7 @@ async function stepAndroidCommand(submit = false) {
   let published = false;
   try {
     const pj = loadProject(ep.dir);
-    if (id === 'xhs' && pj.id !== ep.id) throw refuse('当前工程与授权期 ID 不一致');
+    if (pj.id !== ep.id) throw refuse('当前工程与授权期 ID 不一致');
     if (!pj.platforms[id] || pj.platforms[id].skip) throw refuse('工程中没有可操作的平台');
     const errors = domesticErrors(pj, ep.dir, [id]);
     if (errors.length) {
@@ -710,9 +841,9 @@ async function stepAndroidCommand(submit = false) {
       throw refuse(errors.join('；'));
     }
     if (getTask(ep.id, id)?.state === 'published') { console.log(table(ep.id)); return; }
-    if (id === 'xhs' && submit && getTask(ep.id, id)?.state === 'scheduled') throw refuse('本期小红书已定时，只能核验');
+    if (submit && getTask(ep.id, id)?.state === 'scheduled') throw refuse('本期已有定时记录，只能核验');
     if (!androidJournal(ep.id, id)) throw refuse('先运行 hub run <工程目录> --only ' + id + ' 生成截图和预填记录');
-    const r = await androidStep(ep, pj, id, { review, verify: args.includes('--verify'), submit });
+    const r = await androidStep(ep, pj, id, { review, verify: args.includes('--verify'), submit, discard: args.includes('--discard-draft') });
     published = !!r.post;
     console.log(JSON.stringify(r));
   } finally { held.release(); }
@@ -772,7 +903,7 @@ try {
     if (!list.length) console.log('还没有记录');
     for (const e of list) { console.log(`\n【${e.id}】${e.name}  定时 ${e.schedule || '立即'}\n${table(e.id)}`); if (args.includes('--logs')) console.log(recentLogs(e.id).map(l => `  ${l.ts.slice(11, 19)} ${l.platform} ${l.action} ${l.result}`).join('\n')); }
   } else if (cmd === 'mark') {
-    if (args[3] === 'published' && (args[2] === 'x' || isAndroid(args[2]) || args[2] === 'xhs' && xhsAndroidRecorded(args[1]))) {
+    if (args[3] === 'published' && MANAGED.includes(args[2])) {
       throw refuse('该平台须经本人主页和具体帖子核验，使用 hub sync 或 hub android-step --verify');
     }
     setTask(args[1], args[2], args[3], (args[4] && !args[4].startsWith('--') ? args[4] : '人工标记'), { url: opt('--url') || undefined }); log(args[1], args[2], 'mark', args[3]); console.log(table(args[1])); }

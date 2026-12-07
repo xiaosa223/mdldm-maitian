@@ -1,11 +1,7 @@
 # 每个平台的发布时间
 
-同一期作品在各平台的发表时间可能不同。本变更在 tasks 增加 published_at 与 published_title，启动时检查旧库列定义后补列；重复启动不重复迁移。setTask 的普通状态更新保留已记录的时间和标题。
+同一期作品可以在各平台不同时间公开。SQLite 的 `tasks` 保存 `published_at`、`published_title` 和 `public_evidence`。确认公开时写入 UTC 时间，旧库中已有的时间和标题保留。历史记录缺少公开证据时，重新核验后才参与同龄复盘。定时、审核和转码各有状态，平台侧时间另存为 `platform_phase_at`。
 
-hub sync 将平台回读时间规范为北京时间，写入任务、工程 publish.json 和数据库快照。支持秒/毫秒时间戳、中文日期、带时区的 ISO 字符串；没有有效时间时保留原值。
+`hub sync` 接受秒或毫秒时间戳、中文日期和带时区的 ISO 时间。工程 `publish.json` 和数据库快照的 `published_at` 使用北京时间展示，`发布记录.json` 的 `publishedAt` 使用 ISO 时间。网页可展示逐平台状态、采样年龄以及缺证据、未满龄和缺测。详情见[三平台发布与复盘](deterministic-publishing.md)。
 
-单期页显示每家平台的发布时间。整期 publishAt 优先取主平台中最早有效时间，只有视频号时采用视频号；仅有扩展平台时取扩展平台。跳过的平台不参与定位，未回读到时间时前端沿用排期。
-
-封面 coverVer 根据文件修改时间与大小生成；日历、档案和单期页使用该版本号，替换同名封面后可刷新缓存。
-
-验证：node --test test/published-at.test.mjs，覆盖旧库迁移、重复加载、状态更新保留元信息及时间格式转换。可在单期页回读后核对平台时间、工程快照，再替换同名封面确认 URL 的版本号更新。
+`node --test tests/published-at.test.mjs tests/deterministic-publishing.test.mjs` 覆盖旧库迁移、元信息保留和按公开时间取样。

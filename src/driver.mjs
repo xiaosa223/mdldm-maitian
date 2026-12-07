@@ -1,4 +1,6 @@
 // 驱动选择：direct = 中控直连专用 Chrome（默认）；plugin = 通过插件面板的开发桥
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { config } from './feishu.mjs';
@@ -42,6 +44,7 @@ const tooOld = (id) => { const p = pluginInfo(); return `麦田发布助手 ${p.
 
 // 跑一批平台；onState(st) 在每次状态变化时调用，st = {id, status, logs, tabId}
 export async function runBatch(project, batch, onState, onStall) {
+  if (batch.includes('bilibili') && !project.bilibiliDraft) throw new Error('B站只通过绑定主 UID 的专用草稿入口填稿');
   if (batch.some(id => publishTransport(config, id) !== 'chrome')) throw new Error('Android 平台必须经 Hub 截图复核步骤，不能交给 Chrome 填写');
   assertDomestic(project.data, path.resolve(config.rootPath, project.dir), batch);
   if (mode !== 'plugin') {
@@ -102,4 +105,40 @@ export async function openTrafficLogin(target) {
   if (mode === 'plugin') throw new Error('账号流量登录请使用 direct 模式，或在现有发布助手浏览器中登录');
   const shim = await import('./chrome-shim.mjs');
   return shim.withBrowser(target, () => openForLogin(['https://member.bilibili.com/']));
+}
+
+export async function withBilibiliBrowser(target, fn) {
+  if (mode !== 'direct') throw new Error('B站投稿草稿需要专用 Chrome 的 direct 模式');
+  const shim = await import('./chrome-shim.mjs');
+  return shim.withBrowser({ ...target, requireExistingChrome: true }, async () => {
+    await shim.launchChrome();
+    const resolved = fs.realpathSync(target.chromeProfile);
+    const dailyRoots = [
+      path.join(os.homedir(), 'Library', 'Application Support', 'Google', 'Chrome'),
+      path.join(process.env.LOCALAPPDATA || os.homedir(), 'Google', 'Chrome', 'User Data'),
+      path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'google-chrome'),
+    ];
+    if (dailyRoots.some(daily => resolved === daily || resolved.startsWith(daily + path.sep))) throw new Error('B站需要独立 Chrome 资料目录');
+    const versionTab = await shim.chrome.tabs.create({ url: 'chrome://version/' });
+    try {
+      let actual;
+      for (let i = 0; i < 5 && !actual; i++) {
+        await sleep(300);
+        const result = await shim.chrome.debugger.sendCommand({ tabId: versionTab.id }, 'Runtime.evaluate', {
+          expression: "document.querySelector('#profile_path')?.innerText", returnByValue: true,
+        });
+        actual = result.result?.value;
+      }
+      if (!actual || path.dirname(fs.realpathSync(actual)) !== resolved) throw new Error('CDP 当前 Chrome 资料目录与发布配置不一致');
+    } finally { await shim.chrome.tabs.remove(versionTab.id); }
+    return fn();
+  });
+}
+
+export async function withGuestPage(url, fn) {
+  const shim = await import('./chrome-shim.mjs');
+  return shim.withGuestTab(url, async tab => {
+    await sleep(2500);
+    return fn(tab);
+  });
 }

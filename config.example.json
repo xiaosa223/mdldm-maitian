@@ -9,6 +9,7 @@
   "learnLinks": true,
   "chromePort": 9333,
   "chromeProfile": "~/publish-hub/chrome-profile",
+  "bilibiliAccounts": [{ "id": "default", "uid": "" }],
 
   "rootPath": "/Volumes/<NAS 共享名>/视频导出",
   "nasUrl": "smb://<用户名>@<NAS 地址>/<共享名>",

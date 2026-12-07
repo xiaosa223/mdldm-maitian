@@ -7,6 +7,7 @@ import { applyFeishuPatch, applySitePatch, saveConfig, saveSchedules, testSite }
 import { normalizeSchedules, notifyScheduleChange } from './schedules.mjs';
 import { learnOn, learnUrl } from './learn.mjs';
 import { buildSalesSummary, salesDateRange } from './sales.mjs';
+import { MANAGED } from './publish-manifest.mjs';
 import { review } from './review.mjs';
 import { accessEmail } from './access.mjs';
 import { readArchiveNotes, saveArchiveNotes } from './archive-notes.mjs';
@@ -34,7 +35,7 @@ function episodeView(ep, full = false) {
     const p = pj.platforms[t.platform] || {};
     return { platform: t.platform, name: NAMES[t.platform] || t.platform, state: t.state, stateCn: STATE_CN[t.state] || t.state, detail: t.detail || '', url: t.url || '', updatedAt: t.updated_at,
       m: m && { day: m.day, views: m.views, likes: m.likes, comments: m.comments, favorites: m.favorites, shares: m.shares, extra: JSON.parse(m.extra || '{}') },
-      publishedAt: t.published_at || p.published_at || '', publishedTitle: t.published_title || p.published_title || '',
+      publishedAt: MANAGED.includes(t.platform) ? t.public_evidence && t.state === 'published' ? t.published_at : '' : t.published_at || p.published_at || '', publishedTitle: t.published_title || p.published_title || '',
       ...(full ? { copy: { title: p.title || p.shortTitle || '', body: p.desc || p.body || p.text || p.description || '', tags: p.tags || p.topics || [], covers: p.covers || [] }, shot: fs.existsSync(path.join(ep.dir, '发布档案', `${t.platform}.jpg`)) } : {}) };
   });
   // 封面缓存版本号：封面文件被替换（同 URL、新内容）时改 v，避免浏览器继续用旧的占位图
@@ -58,12 +59,12 @@ function episodeView(ep, full = false) {
   let firstPublish = 0, anyPublish = 0;
   for (const [pid, p] of Object.entries(pj.platforms || {})) {
     if (p.skip) continue;
-    const t = when((tasks.find(t => t.platform === pid) || {}).publishedAt || p.published_at);
+    const t = when((tasks.find(t => t.platform === pid) || {}).publishedAt || (!MANAGED.includes(pid) && p.published_at));
     if (!Number.isFinite(t)) continue;
     if (ANCHOR_PLAT.has(pid) && (!anyPublish || t < anyPublish)) anyPublish = t;   // 兜底：只有视频号发过也照样定位
     if (MAIN_PLAT.includes(pid) && (!firstPublish || t < firstPublish)) firstPublish = t;
   }
-  const fallback = Object.entries(pj.platforms || {}).filter(([, p]) => !p.skip).map(([, p]) => when(p.published_at)).filter(Number.isFinite);
+  const fallback = Object.entries(pj.platforms || {}).filter(([id, p]) => !p.skip && !MANAGED.includes(id)).map(([, p]) => when(p.published_at)).filter(Number.isFinite);
   const publishMs = firstPublish || anyPublish || (fallback.length ? Math.min(...fallback) : 0);
   const publishAt = publishMs ? new Date(publishMs).toISOString() : '';
   const out = { id: ep.id, episode: ep.episode, name: ep.name, short: short(ep.name), nick: nickOf(ep.name, pj), schedule: ep.schedule, publishAt, createdAt: ep.created_at, dir: ep.dir,
@@ -73,8 +74,17 @@ function episodeView(ep, full = false) {
     out.metrics = db.prepare('SELECT day, platform, views, likes, comments, favorites, shares FROM metrics WHERE episode_id=? ORDER BY day').all(ep.id);
     out.snapshotAt = snap && snap.taken_at;
     // 复盘：已经到了第 1/3/7 天的节点（和飞书卡片同一套算法）
-    const t0 = Date.parse(ep.schedule || ep.created_at);
-    out.reviews = tasks.some(t => t.state === 'published') ? [1, 3, 7].filter(a => Date.now() >= t0 + a * 864e5 || a === 1).map(a => { try { const r = review(ep, a); return { age: a, partial: Date.now() < t0 + a * 864e5, views: r.cur.views, ints: r.cur.ints, rows: r.cur.rows.map(x => ({ p: x.p, views: x.m.views, inter: x.m.likes + x.m.comments + x.m.favorites + x.m.shares })), prev: r.prev && { nick: r.prev.nick, views: r.prev.views, rows: r.prev.rows.map(x => ({ p: x.p, views: x.m.views })) }, fans: r.fans.sum, conv: r.conv || null }; } catch { return null; } }).filter(Boolean) : [];
+    out.reviews = tasks.some(t => ['published', 'verification_pending', 'handed_off', 'reviewing', 'scheduled', 'processing'].includes(t.state))
+      ? [1, 3, 7].map(age => {
+        const r = review(ep, age);
+        return {
+          age, partial: r.cur.pending.some(row => row.state === 'not-due'), missing: r.cur.pending,
+          views: r.cur.views, ints: r.cur.ints, sampleCount: r.cur.rows.length,
+          rows: r.cur.rows.map(x => ({ p: x.p, views: x.m.views, ageHours: x.m.ageHours, inter: x.m.likes + x.m.comments + x.m.favorites + x.m.shares })),
+          prev: r.prev && { views: r.prev.views, currentViews: r.prev.currentViews, rows: r.prev.rows.map(x => ({ p: x.p, nick: x.nick, views: x.m.views, ageHours: x.m.ageHours })) },
+          fans: r.fans.sum, conv: r.conv || null,
+        };
+      }) : [];
     out.files = ['成片.mp4', '字幕.srt', '发布素材.md', 'publish.json', '发布记录.json'].filter(f => fs.existsSync(path.join(ep.dir, f)));
   }
   return out;

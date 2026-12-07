@@ -25,6 +25,7 @@ export function readTree(xml, pkg) {
       package: a.package, id: a['resource-id']?.split('/').at(-1) || '', text: a.text || '',
       desc: a['content-desc'] || '', className: a.class || '', bounds, parent: stack.at(-1),
       enabled: a.enabled === 'true', clickable: a.clickable === 'true', focused: a.focused === 'true',
+      showingHint: a['showing-hint-text'] === 'true',
       selected: a.checked === 'true' || a.selected === 'true', children: [],
     };
     n.parent?.children.push(n);
@@ -61,12 +62,18 @@ export const point = (node, display, reference) => {
 };
 
 export function xhsIdentity(nodes, expected) {
-  const ids = nodes.filter(n => /^(?:小红书号|小紅書號)\s*[:：]\s*\d+$/.test(n.text));
-  const own = control(nodes, /^(?:编辑资料|編輯資料|编辑个人资料|编辑主页)$/);
-  if (!own || ids.length !== 1) return false;
+  const marker = /^(?:小红书号|小紅書號)\s*[:：]\s*(\d+)$/;
+  const owner = /^(?:编辑资料|編輯資料|编辑个人资料|编辑主页)$/;
+  const ids = nodes.filter(n => label(n, marker));
+  const edit = nodes.filter(n => n.enabled && label(n, owner));
+  if (ids.length !== 1 || edit.length !== 1) return false;
   const id = ids[0];
-  const names = id.parent?.children.filter(n => n !== id && n.text === expected.name && nodes.includes(n)) || [];
-  return names.length === 1 && id.text.match(/\d+$/)[0] === expected.id;
+  const value = (id.text.match(marker) || id.desc.match(marker))?.[1];
+  for (let container = id.parent, levels = 0; container && levels < 4; container = container.parent, levels++) {
+    const names = descendants(container).filter(n => nodes.includes(n) && (n.text === expected.name || n.desc === expected.name));
+    if (names.length) return names.length === 1 && value === expected.id;
+  }
+  return false;
 }
 
 export function xDrawerIdentity(nodes, handle) {
@@ -78,11 +85,21 @@ export function xDrawerIdentity(nodes, handle) {
   return identities.length === 1 && identities[0].text.toLowerCase() === `@${handle.toLowerCase()}`;
 }
 
-export function xProfile(nodes, handle) {
+export function xProfileIdentity(nodes, handle) {
+  const edit = control(nodes, /^(?:Edit profile|编辑个人资料|編輯個人資料|编辑资料)$/i);
+  if (!edit) return false;
   const headings = nodes.filter(n => /^(?:profile_header|profile_header_container)$/.test(n.id));
-  if (headings.length !== 1 || !control(nodes, /^(?:Edit profile|编辑个人资料|編輯個人資料|编辑资料)$/i)) return null;
-  const identity = descendants(headings[0]).filter(n => /^(?:screen_name|user_screen_name)$/.test(n.id) && /^@[\w]{1,15}$/.test(n.text));
-  if (identity.length !== 1 || identity[0].text.toLowerCase() !== `@${handle.toLowerCase()}`) return null;
+  if (headings.length > 1) return false;
+  const screen = nodes.filter(n => n.id === 'UserProfileScreen');
+  const section = headings[0] || (screen.length === 1 && descendants(screen[0]).includes(edit) ? edit.parent : null);
+  if (!section) return false;
+  const identity = descendants(section).filter(n => /^@[\w]{1,15}$/.test(n.text) && nodes.includes(n) &&
+    (!headings.length || /^(?:screen_name|user_screen_name)$/.test(n.id)));
+  return identity.length === 1 && identity[0].text.toLowerCase() === `@${handle.toLowerCase()}`;
+}
+
+export function xProfile(nodes, handle) {
+  if (!xProfileIdentity(nodes, handle)) return null;
   const tweet = n => /^(?:tweet|tweet_row)$/i.test(n.id);
   function topLevel(n) {
     for (let parent = n.parent; parent; parent = parent.parent) if (tweet(parent)) return false;
@@ -97,8 +114,14 @@ export function xProfile(nodes, handle) {
     const match = links[0]?.match(/\.com\/([\w]+)\/status\/(\d+)$/);
     const pinned = content.some(n => label(n, /^(?:Pinned|置顶|已置顶|已置頂)$/i));
     if (texts.length !== 1 || authors.length !== 1 || authors[0].text.toLowerCase() !== `@${handle.toLowerCase()}` || links.length !== 1 || match?.[1].toLowerCase() !== handle.toLowerCase()) return null;
+    const visibility = content.filter(n => /^(?:tweet_visibility|tweet_audience)$/.test(n.id)).map(n => n.text || n.desc);
+    const timestamp = content.filter(n => /^(?:tweet_timestamp|tweet_published_at)$/.test(n.id)).map(n => n.text || n.desc);
+    const renderedTime = timestamp.length === 1 && /^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:\d{2})$/.test(timestamp[0]) ? Date.parse(timestamp[0]) : NaN;
+    const encodedTime = Number((BigInt(match[2]) >> 22n) + 1288834974657n);
+    const publicEvidence = visibility.length === 1 && /^(?:Public|公开|所有人可见)$/i.test(visibility[0]) &&
+      Math.abs(encodedTime - renderedTime) < 60_000 ? 'x:rendered-audience+post-time' : null;
     const media = content.some(n => /^(?:tweet_media|tweet_media_thumbnail|tweet_video|video_player)$/.test(n.id));
-    return { id: match[2], text: texts[0].text, url: `https://x.com/${handle}/status/${match[2]}`, pinned, media };
+    return { id: match[2], text: texts[0].text, url: `https://x.com/${handle}/status/${match[2]}`, pinned, media, publicEvidence };
   });
   if (!rows.length) return nodes.some(n => /^(?:No posts yet|尚未发帖|暂无帖子)$/i.test(n.text)) ? [] : null;
   return posts.every(Boolean) ? posts.filter((p, i) => i === 0 || posts[0].pinned) : null;

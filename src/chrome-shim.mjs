@@ -15,14 +15,15 @@ const context = new AsyncLocalStorage(), connections = new Map(), owners = new M
 let nextTab = 1000;
 function connection(options = config) {
   const port = options.chromePort || 9333, profile = profileOf(options);
-  const key = `${port}\0${profile}`;
-  if (!connections.has(key)) connections.set(key, createConnection(port, profile));
+  const key = `${port}\0${profile}\0${!!options.requireExistingChrome}`;
+  if (!connections.has(key)) connections.set(key, createConnection(port, profile, options.requireExistingChrome));
   return connections.get(key);
 }
 const current = () => context.getStore() || connection();
 const owner = (id) => { const c = owners.get(id); if (!c) throw new Error(`No tab with id: ${id}.`); return c; };
 export const withBrowser = (options, fn) => context.run(connection(options), fn);
 export const launchChrome = (options) => current().launchChrome(options);
+export const withGuestTab = (url, fn) => current().withGuestTab(url, fn);
 export const adoptTargets = (re) => current().adoptTargets(re);
 export function closeConnection() { for (const c of connections.values()) c.closeConnection(); connections.clear(); }
 
@@ -44,7 +45,7 @@ export const chrome = {
   },
 };
 
-function createConnection(PORT, PROFILE) {
+function createConnection(PORT, PROFILE, existing) {
 
 let ws = null, seq = 0;
 const waiting = new Map();            // id -> {resolve, reject}
@@ -59,6 +60,7 @@ const version = () => fetch(`http://127.0.0.1:${PORT}/json/version`, { signal: A
 // 启动专用 Chrome（已经在跑就直接用）。foreground=true 时把窗口带到前台（登录用）
 async function launchChrome({ foreground = false } = {}) {
   try { await version(); } catch {
+    if (existing) throw new Error(`专用 Chrome 的本机调试端口 ${PORT} 未启用`);
     fs.mkdirSync(PROFILE, { recursive: true });
     const args = [`--user-data-dir=${PROFILE}`, `--remote-debugging-port=${PORT}`, '--remote-debugging-address=127.0.0.1', '--no-first-run', '--no-default-browser-check',
       '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding', '--disable-background-timer-throttling', '--window-size=1500,1000'];
@@ -93,7 +95,7 @@ async function doConnect() {
       return;
     }
     // 「离开此网站？」等弹窗：自动点离开，不让它卡住浏览器
-    if (m.method === 'Page.javascriptDialogOpening' && m.sessionId) raw('Page.handleJavaScriptDialog', { accept: true }, m.sessionId).catch(() => {});
+    if (!existing && m.method === 'Page.javascriptDialogOpening' && m.sessionId) raw('Page.handleJavaScriptDialog', { accept: true }, m.sessionId).catch(() => {});
     if (m.method === 'Target.targetDestroyed') { const t = byTarget.get(m.params.targetId); if (t) { tabs.delete(t); owners.delete(t); byTarget.delete(m.params.targetId); } }
   };
   ws.onclose = () => { ws = null; for (const w of waiting.values()) { clearTimeout(w.timer); w.reject(new Error('专用 Chrome 断开了')); } waiting.clear(); for (const id of tabs.keys()) owners.delete(id); tabs.clear(); byTarget.clear(); };
@@ -121,9 +123,9 @@ const chrome = {
   runtime: { id: 'publish-hub' },
   scripting: { executeScript: async () => { throw new Error('专用 Chrome 里不支持 scripting'); } },
   tabs: {
-    async create({ url, active = false }) {
+    async create({ url, active = false, browserContextId }) {
       await connect();
-      const { targetId } = await raw('Target.createTarget', { url: url || 'about:blank', background: !active });
+      const { targetId } = await raw('Target.createTarget', { url: url || 'about:blank', background: !active, ...(browserContextId ? { browserContextId } : {}) });
       const id = nextTab++; tabs.set(id, { targetId }); byTarget.set(targetId, id); owners.set(id, api);
       return { id, url, windowId: 1 };
     },
@@ -161,11 +163,19 @@ async function adoptTargets(re) {
     return id;
   });
 }
+async function withGuestTab(url, fn) {
+  await connect();
+  const { browserContextId } = await raw('Target.createBrowserContext', { disposeOnDetach: true });
+  try {
+    const tab = await chrome.tabs.create({ url, browserContextId });
+    return await fn(tab.id);
+  } finally { await raw('Target.disposeBrowserContext', { browserContextId }); }
+}
 function closeConnection() {
   if (ws) { ws.onclose = null; ws.close(); ws = null; }
   for (const w of waiting.values()) { clearTimeout(w.timer); w.reject(new Error('专用 Chrome 连接已关闭')); } waiting.clear();
   for (const id of tabs.keys()) owners.delete(id); tabs.clear(); byTarget.clear();
 }
-const api = { chrome, launchChrome, adoptTargets, closeConnection };
+const api = { chrome, launchChrome, adoptTargets, withGuestTab, closeConnection };
 return api;
 }

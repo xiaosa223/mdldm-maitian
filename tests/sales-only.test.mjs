@@ -94,6 +94,8 @@ test('run still validates when a publishing target is selected alongside sales-o
   const manifest = path.join(dir, 'publish.json');
   const data = JSON.parse(fs.readFileSync(manifest, 'utf8'));
   data.platforms.bilibili = { title: '视频' };
+  const cfg = JSON.parse(fs.readFileSync(f.env.MAITIAN_CONFIG, 'utf8'));
+  fs.writeFileSync(f.env.MAITIAN_CONFIG, JSON.stringify({ ...cfg, bilibiliAccounts: [{ id: 'default', uid: '42' }] }));
   fs.writeFileSync(manifest, JSON.stringify(data));
   const r = f.run('run', dir, '--only', 'zsz,bilibili');
   assert.equal(r.status, 1); assert.match(r.stderr, /TEST_VALIDATION_REJECTED/);
@@ -174,6 +176,7 @@ test('sales review keeps cents and excludes stale attribution and registration',
     if(!D.db.prepare('PRAGMA table_info(site_daily)').all().some(c=>c.name==='refund'))D.db.exec('ALTER TABLE site_daily ADD COLUMN refund REAL');
     D.db.prepare('INSERT INTO site_daily(day,reg,vip,orders,revenue,refund) VALUES (?,?,?,?,?,?)').run('2026-11-11',null,null,3,123.45,12.34);
     D.upsertEpisode({id:'x',name:'内容',schedule:'2026-11-10T00:00:00+08:00',dir:'unused'});
+    D.setTask('x','x','published','', {url:'https://x.com/fixture/status/1',publishedAt:'2026-11-10T00:00:00+08:00',publicEvidence:'fixture'});
     D.saveSnapshot('x',{platforms:{x:{text:'utm_campaign=test'}}});
     D.db.prepare('INSERT INTO site_campaigns(campaign,reg,vip,orders,revenue) VALUES (?,?,?,?,?)').run('test',999,888,77,666);
     const R=await import('./src/review.mjs');const e=D.getEpisode('x');const v=R.review(e,7);

@@ -8,7 +8,10 @@ const fmt = (n) => n == null ? '–' : Math.round(n).toLocaleString('en-US');
 const pct = (a, b, d = 1) => b ? (a / b * 100).toFixed(d) + '%' : '–';
 const bj = (t) => new Date(t + 8 * 3600e3).toISOString();           // 北京时间的 ISO 串
 const dayOf = (t) => bj(t).slice(0, 10);
-const pubAt = (ep) => Date.parse(ep.schedule || ep.created_at);
+const publicTime = task => task.state === 'published' && task.public_evidence && task.url
+  ? Date.parse(task.published_at) : NaN;
+const publicTimes = ep => getTasks(ep.id).map(publicTime).filter(Number.isFinite);
+const earliest = ep => Math.min(...publicTimes(ep));
 const short = (n) => (n || '').split(/[｜|]/)[0].trim();
 const pjOf = (id) => { try { return JSON.parse((db.prepare('SELECT project FROM snapshots WHERE episode_id=?').get(id) || {}).project || '{}'); } catch { return {}; } };
 // 和网页一致：publish.json 里写了 nick 就用它，否则取标题第一个标点前那段
@@ -21,15 +24,38 @@ function at(eid, p, t) {
   const r = s && (!m || s.ts.slice(0, 10) >= m.day) ? s : m;
   return r ? { views: r.views || 0, likes: r.likes || 0, comments: r.comments || 0, favorites: r.favorites || 0, shares: r.shares || 0 } : null;
 }
-const inter = (m) => m ? m.likes + m.comments + m.favorites + m.shares : 0;
-// 有没有这一期在这个年龄附近的真实数据（麦田上线前的期没有，不能硬比）
-const hasDataBy = (eid, t) => !!db.prepare('SELECT 1 FROM metrics WHERE episode_id=? AND day<=? LIMIT 1').get(eid, dayOf(t));
+const inter = m => m ? m.likes + m.comments + m.favorites + m.shares : 0;
 
-function snapshot(ep, ageDays) {
-  const t = Math.min(Date.now(), pubAt(ep) + ageDays * DAY);
-  const rows = PL.map(p => ({ p, m: at(ep.id, p, t) })).filter(r => r.m && r.m.views != null);
-  const views = rows.reduce((s, r) => s + r.m.views, 0), ints = rows.reduce((s, r) => s + inter(r.m), 0);
-  return { t, rows, views, ints };
+function sameAgeSample(eid, task, publishedAt, cutoff) {
+  const from = new Date(publishedAt).toISOString();
+  const to = new Date(cutoff).toISOString();
+  const row = db.prepare(`SELECT *, collected_at AS observed FROM metrics
+    WHERE episode_id=? AND platform=? AND collected_at BETWEEN ? AND ? AND views IS NOT NULL
+    ORDER BY collected_at DESC LIMIT 1`).get(eid, task.platform, from, to);
+  const sample = db.prepare(`SELECT *, ts || ':00.000Z' AS observed FROM samples
+    WHERE episode_id=? AND platform=? AND ts BETWEEN ? AND ? AND views IS NOT NULL
+    ORDER BY ts DESC LIMIT 1`).get(eid, task.platform, from.slice(0, 16), to.slice(0, 16));
+  // samples.ts 只有分钟，起始分钟无法确定先采样还是先发布。
+  const eligible = sample?.observed >= from && sample.observed <= to ? sample : null;
+  const selected = eligible && (!row || eligible.observed >= row.observed) ? eligible : row;
+  if (!selected) return null;
+  return {
+    views: selected.views, likes: selected.likes || 0, comments: selected.comments || 0,
+    favorites: selected.favorites || 0, shares: selected.shares || 0,
+    ageHours: (Date.parse(selected.observed) - publishedAt) / 3600e3,
+  };
+}
+
+function snapshot(ep, ageDays, now) {
+  const rows = [], pending = [];
+  for (const task of getTasks(ep.id)) {
+    if (!PL.includes(task.platform) || task.state === 'skipped') continue;
+    const p = task.platform, publishedAt = publicTime(task), cutoff = publishedAt + ageDays * DAY;
+    const m = Number.isFinite(publishedAt) && cutoff <= now ? sameAgeSample(ep.id, task, publishedAt, cutoff) : null;
+    if (m) rows.push({ p, m, publishedAt });
+    else pending.push({ p, state: !Number.isFinite(publishedAt) ? 'missing-publication' : cutoff > now ? 'not-due' : 'missing-sample' });
+  }
+  return { rows, pending, views: rows.reduce((sum, r) => sum + r.m.views, 0), ints: rows.reduce((sum, r) => sum + inter(r.m), 0) };
 }
 const fansGain = (from, to) => {
   const out = {}; let sum = 0;
@@ -45,32 +71,44 @@ const money = n => n == null ? '–' : n.toLocaleString('en-US', { minimumFracti
 const campaignOf = (ep) => (JSON.stringify(pjOf(ep.id).platforms || {}).match(/utm_campaign=([\w-]+)/) || [])[1] || '';
 
 // 结构化复盘：网页和飞书卡片共用
-export function review(ep, ageDays) {
-  const cur = snapshot(ep, ageDays);
-  const prev = episodes().filter(e => e.id !== ep.id && pubAt(e) < pubAt(ep) && hasDataBy(e.id, pubAt(e) + ageDays * DAY))
-    .sort((a, b) => pubAt(b) - pubAt(a))[0];
-  const pv = prev ? snapshot(prev, ageDays) : null;
-  const fans = fansGain(pubAt(ep), cur.t);
+export function review(ep, ageDays, now = Date.now()) {
+  const cur = snapshot(ep, ageDays, now);
+  const other = episodes().filter(e => e.id !== ep.id && (ep.episode == null || e.episode == null || e.episode < ep.episode));
+  const histories = other.map(e => ({ e, rows: snapshot(e, ageDays, now).rows }));
+  const paired = cur.rows.flatMap(current => {
+    const previous = histories.flatMap(({ e, rows }) => rows.filter(row => row.p === current.p && row.publishedAt < current.publishedAt)
+      .map(row => ({ ...row, id: e.id, nick: nickOf(e), episode: e.episode })))
+      .sort((a, b) => (b.episode ?? 0) - (a.episode ?? 0) || b.publishedAt - a.publishedAt)[0];
+    return previous ? [previous] : [];
+  });
+  const prev = paired.length ? {
+    rows: paired, views: paired.reduce((sum, r) => sum + r.m.views, 0),
+    currentViews: cur.rows.filter(row => paired.some(p => p.p === row.p)).reduce((sum, row) => sum + row.m.views, 0),
+  } : null;
+  const from = earliest(ep), to = Math.min(now, from + ageDays * DAY);
+  const fans = Number.isFinite(from) && to >= from ? fansGain(from, to) : { sum: 0, out: {} };
   const camp = campaignOf(ep), conv = SITE?.salesOnly ? null : camp && db.prepare('SELECT * FROM site_campaigns WHERE campaign=?').get(camp);
-  const site = SITE ? siteSum(pubAt(ep), cur.t) : null;
-  return { ep: { id: ep.id, episode: ep.episode, name: ep.name, nick: nickOf(ep) }, ageDays, cur, prev: prev && { id: prev.id, nick: nickOf(prev), ...pv }, fans, conv, site };
+  const site = SITE && Number.isFinite(from) && to >= from ? siteSum(from, to) : null;
+  return { ep: { id: ep.id, episode: ep.episode, name: ep.name, nick: nickOf(ep) }, ageDays, cur, prev, fans, conv, site };
 }
 
 export function reviewText(r) {
   const { ep, ageDays, cur, prev, fans, conv, site } = r;
   const L = [`📈 第 ${ep.episode ?? '?'} 期发布 ${ageDays} 天复盘｜${ep.nick}`];
-  L.push(`全平台播放 ${fmt(cur.views)}，互动 ${fmt(cur.ints)}，互动率 ${pct(cur.ints, cur.views)}`);
+  L.push(cur.rows.length ? `可比样本播放 ${fmt(cur.views)}，互动 ${fmt(cur.ints)}，互动率 ${pct(cur.ints, cur.views)}` : '当前没有满足时间条件的样本');
   if (prev && prev.views) {
-    const k = cur.views / prev.views;
-    L.push(`同龄对比：上一期「${prev.nick}」第 ${ageDays} 天是 ${fmt(prev.views)}，这一期是它的 ${k >= 1 ? k.toFixed(1) + ' 倍' : pct(cur.views, prev.views, 0)}`);
+    const k = prev.currentViews / prev.views;
+    L.push(`同龄对比：可配对平台第 ${ageDays} 天合计 ${fmt(prev.views)}，这一期是它的 ${k >= 1 ? k.toFixed(1) + ' 倍' : pct(prev.currentViews, prev.views, 0)}`);
   }
   L.push('');
   const sorted = [...cur.rows].sort((a, b) => b.m.views - a.m.views);
   for (const { p, m } of sorted) {
     const pm = prev && prev.rows.find(x => x.p === p);
-    const cmp = pm && pm.m.views ? `，上一期同龄 ${fmt(pm.m.views)}` : '';
-    L.push(`${NAMES[p]}：播放 ${fmt(m.views)}（占 ${pct(m.views, cur.views, 0)}）${p === 'zsz' || !inter(m) ? '' : `｜互动率 ${pct(inter(m), m.views)}`}${cmp}`);
+    const cmp = pm ? `，第 ${pm.episode ?? '?'} 期同龄 ${fmt(pm.m.views)}（${pm.m.ageHours.toFixed(1)} 小时采样）` : '';
+    L.push(`${NAMES[p]}：播放 ${fmt(m.views)}（${m.ageHours.toFixed(1)} 小时采样，占 ${pct(m.views, cur.views, 0)}）${p === 'zsz' || !inter(m) ? '' : `｜互动率 ${pct(inter(m), m.views)}`}${cmp}`);
   }
+  const reasons = { 'missing-publication': '缺公开时间证据', 'not-due': '未满龄', 'missing-sample': '缺测' };
+  for (const row of cur.pending) L.push(`${NAMES[row.p]} ${reasons[row.state]}`);
   const best = sorted[0], bestRate = [...cur.rows].filter(x => x.m.views >= 100).sort((a, b) => inter(b.m) / b.m.views - inter(a.m) / a.m.views)[0];
   L.push('');
   if (best) L.push(`结论：播放主要来自 ${NAMES[best.p]}${bestRate && bestRate.p !== best.p ? `，互动最好的是 ${NAMES[bestRate.p]}（${pct(inter(bestRate.m), bestRate.m.views)}）` : ''}。`);
@@ -97,7 +135,7 @@ export function weekly(now = Date.now()) {
     return { sum, per, byEp: byEp.sort((x, y) => y.es - x.es) };
   };
   const cur = gain(from, to), prv = gain(pFrom, pTo);
-  const pubs = episodes().filter(e => pubAt(e) >= from && pubAt(e) <= to).sort((a, b) => pubAt(a) - pubAt(b));
+  const pubs = episodes().filter(e => publicTimes(e).some(t => t >= from && t <= to)).sort((a, b) => earliest(a) - earliest(b));
   const fans = fansGain(from, to), fansP = fansGain(pFrom, pTo);
   const site = SITE ? siteSum(from, to, SITE.salesOnly) : null, siteP = SITE ? siteSum(pFrom, pTo, SITE.salesOnly) : null;
   const vs = (a, b) => b ? `（上周 ${fmt(b)}，${a >= b ? '+' : ''}${pct(a - b, b, 0)}）` : '';
@@ -118,9 +156,14 @@ export function weekly(now = Date.now()) {
 export function due(done) {
   const out = [];
   for (const ep of episodes()) {
-    const t0 = pubAt(ep); if (!t0 || t0 > Date.now()) continue;
-    if (!getTasks(ep.id).some(t => t.state === 'published')) continue;
-    for (const age of [1, 3, 7]) if (Date.now() >= t0 + age * DAY && Date.now() < t0 + (age + 2) * DAY && done(`review:${ep.id}:${age}`)) out.push(reviewText(review(ep, age)));
+    const times = publicTimes(ep);
+    if (!times.length) continue;
+    const last = Math.max(...times);
+    for (const age of [1, 3, 7]) {
+      if (Date.now() >= last + age * DAY && Date.now() < last + (age + 2) * DAY && done(`review:${ep.id}:${age}:${last}`)) {
+        out.push(reviewText(review(ep, age)));
+      }
+    }
   }
   const d = new Date(Date.now() + 8 * 3600e3);
   if (d.getUTCDay() === 1) { const w = weekly(); if (done(`weekly:${w.key}`)) out.push(w.text); }

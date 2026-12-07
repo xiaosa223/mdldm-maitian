@@ -163,7 +163,7 @@ node <麦田>/src/hub.mjs plan "<工程目录>"
 node <麦田>/src/hub.mjs run "<工程目录>"     # 放后台跑
 ```
 
-麦田先查登录、再分批上传并防重。YouTube、Instagram、Threads、自有站点仍走原自动流程。B 站与桌面小红书走 Chrome 预填，由 owner 提交。Android 小红书和 X 默认预填。owner 明确要求立即发布本期时，Codex 持相应平台的授权参数逐张核对截图，满足账号、文案、素材和控件要求后提交一次。
+麦田先查登录、再分批上传并防重。YouTube、Instagram、Threads、自有站点仍走原自动流程。B 站先绑定投稿主 UID，再通过专用 Chrome 填稿和渲染回读，确认交接后由 owner 手动投稿。接入步骤见 [三平台发布与复盘](../../docs/deterministic-publishing.md)。桌面小红书由 owner 提交。Android 小红书和 X 默认预填。owner 明确要求立即发布本期时，Codex 持相应平台的授权参数逐张核对截图，满足账号、文案、素材和控件要求后提交一次。
 
 - **登录**：开跑前先查一遍要跑的平台，没登录的立刻飞书提醒，其他平台照跑；你扫完码 20 分钟内麦田自动补跑。守护进程在发布前一晚 20 点后也会查一遍。
 - **自动提交卡住时**（页面已经填好，但麦田没点）：`hub submit <id> <instagram|threads|youtube>` 单独提交一次。它会先查重，要求专用 Chrome 里恰好有一个填好的发帖页，然后存档截图、核对、点一次、记状态。Android 小红书使用 `hub submit <期ID> xhs --authorize-xhs`，X 使用独立授权。逐张截图步骤见 [Android 手机发布](../android-phone-publishing/SKILL.md)。

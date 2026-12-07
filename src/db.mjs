@@ -8,9 +8,20 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DB_PATH = process.env.MAITIAN_DB || path.join(ROOT, 'data', 'hub.db');
 fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
 export const db = new DatabaseSync(DB_PATH);
-db.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;');
+db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;');
 initAccountTraffic(db);
 db.exec(`
+CREATE TABLE IF NOT EXISTS publication_attempts (
+  episode_id TEXT NOT NULL, platform TEXT NOT NULL, account TEXT NOT NULL,
+  manifest_hash TEXT NOT NULL, content_hash TEXT NOT NULL, manifest TEXT NOT NULL,
+  driver TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL, platform_id TEXT,
+  PRIMARY KEY (episode_id, platform), UNIQUE (platform, account, content_hash)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS publication_account_pending
+  ON publication_attempts(platform, account) WHERE state <> 'published';
+CREATE TABLE IF NOT EXISTS publication_observations (
+  episode_id TEXT NOT NULL, platform TEXT NOT NULL, observed_at TEXT NOT NULL, state TEXT NOT NULL, evidence TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS episodes (id TEXT PRIMARY KEY, episode INTEGER, name TEXT, dir TEXT, schedule TEXT, created_at TEXT);
 CREATE TABLE IF NOT EXISTS tasks (episode_id TEXT, platform TEXT, state TEXT, detail TEXT, url TEXT, tab_id INTEGER, updated_at TEXT, PRIMARY KEY (episode_id, platform));
 CREATE TABLE IF NOT EXISTS metrics (day TEXT, episode_id TEXT, platform TEXT, views INTEGER, likes INTEGER, comments INTEGER, favorites INTEGER, shares INTEGER, extra TEXT, collected_at TEXT, PRIMARY KEY (day, episode_id, platform));
@@ -26,20 +37,26 @@ CREATE TABLE IF NOT EXISTS site_channels (source TEXT PRIMARY KEY, label TEXT, r
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS logs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, episode_id TEXT, platform TEXT, action TEXT, result TEXT);
 `);
-const siteColumns = new Set(db.prepare('PRAGMA table_info(site_daily)').all().map(c => c.name));
-for (const [name, type] of [['refund', 'REAL'], ['paid_users', 'INTEGER'], ['visitors', 'INTEGER']]) {
-  if (!siteColumns.has(name)) db.exec(`ALTER TABLE site_daily ADD COLUMN ${name} ${type}`);
-}
-// 老库补列：每家平台的真实发布时间与当时标题（per-platform 标记）
-const taskColumns = new Set(db.prepare('PRAGMA table_info(tasks)').all().map(c => c.name));
-for (const name of ['published_at', 'published_title']) {
-  if (!taskColumns.has(name)) db.exec(`ALTER TABLE tasks ADD COLUMN ${name} TEXT`);
+db.exec('BEGIN IMMEDIATE');
+try {
+  const siteColumns = new Set(db.prepare('PRAGMA table_info(site_daily)').all().map(c => c.name));
+  for (const [name, type] of [['refund', 'REAL'], ['paid_users', 'INTEGER'], ['visitors', 'INTEGER']]) {
+    if (!siteColumns.has(name)) db.exec(`ALTER TABLE site_daily ADD COLUMN ${name} ${type}`);
+  }
+  const taskColumns = new Set(db.prepare('PRAGMA table_info(tasks)').all().map(c => c.name));
+  for (const name of ['published_at', 'published_title', 'public_evidence', 'platform_phase_at']) {
+    if (!taskColumns.has(name)) db.exec(`ALTER TABLE tasks ADD COLUMN ${name} TEXT`);
+  }
+  db.exec('COMMIT');
+} catch (error) {
+  db.exec('ROLLBACK');
+  throw error;
 }
 const now = () => new Date().toISOString();
 export const NAMES = { bilibili: 'B站', xhs: '小红书', douyin: '抖音', channels: '视频号', kuaishou: '快手', zhihu: '知乎', youtube: 'YouTube', x: 'X', instagram: 'Instagram', threads: 'Threads', wechat: '公众号', zsz: '知识站' };
 // 已经到位、不允许再跑的状态（防重）
-export const LOCKED = ['filled', 'awaiting_user', 'scheduled', 'published'];
-export const STATE_CN = { planned: '计划中', pending: '等待', running: '进行中', filled: '已填好', awaiting_user: '待你点发布', scheduled: '已定时', published: '已发布', failed: '异常', not_logged_in: '未登录', stopped: '已停止', skipped: '跳过' };
+export const LOCKED = ['filled', 'awaiting_user', 'scheduled', 'reviewing', 'processing', 'verification_pending', 'handed_off', 'published'];
+export const STATE_CN = { planned: '计划中', pending: '等待', running: '进行中', filled: '已填好', awaiting_user: '待你点发布', scheduled: '已定时', reviewing: '审核中', processing: '转码中', verification_pending: '待公开核验', rejected: '未通过', handed_off: '已交接待投稿', published: '已发布', failed: '异常', not_logged_in: '未登录', stopped: '已停止', skipped: '跳过' };
 
 export function upsertEpisode(e) {
   db.prepare(`INSERT INTO episodes (id, episode, name, dir, schedule, created_at) VALUES (?,?,?,?,?,?)
@@ -52,10 +69,13 @@ export const getEpisode = (id) => db.prepare('SELECT * FROM episodes WHERE id=?'
 // 返回 true 表示状态真的变了
 export function setTask(eid, p, state, detail = '', extra = {}) {
   const old = getTask(eid, p);
-  db.prepare(`INSERT INTO tasks (episode_id, platform, state, detail, url, tab_id, updated_at, published_at, published_title) VALUES (?,?,?,?,?,?,?,?,?)
-    ON CONFLICT(episode_id, platform) DO UPDATE SET state=excluded.state, detail=excluded.detail, url=COALESCE(excluded.url, tasks.url), tab_id=COALESCE(excluded.tab_id, tasks.tab_id), updated_at=excluded.updated_at, published_at=COALESCE(excluded.published_at, tasks.published_at), published_title=COALESCE(excluded.published_title, tasks.published_title)`)
-    .run(eid, p, state, detail, extra.url ?? null, extra.tabId ?? null, now(), extra.publishedAt ?? null, extra.publishedTitle ?? null);
-  return !old || old.state !== state || old.detail !== detail;
+  db.prepare(`INSERT INTO tasks (episode_id, platform, state, detail, url, tab_id, updated_at, published_at, published_title, public_evidence, platform_phase_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+    ON CONFLICT(episode_id, platform) DO UPDATE SET state=excluded.state, detail=excluded.detail, url=COALESCE(excluded.url, tasks.url), tab_id=COALESCE(excluded.tab_id, tasks.tab_id), updated_at=excluded.updated_at, published_at=COALESCE(excluded.published_at, tasks.published_at), published_title=COALESCE(excluded.published_title, tasks.published_title),
+      public_evidence=COALESCE(excluded.public_evidence, tasks.public_evidence),
+      platform_phase_at=COALESCE(excluded.platform_phase_at, tasks.platform_phase_at)
+      WHERE tasks.state <> 'published' OR excluded.state = 'published'`)
+    .run(eid, p, state, detail, extra.url ?? null, extra.tabId ?? null, now(), extra.publishedAt ?? null, extra.publishedTitle ?? null, extra.publicEvidence ?? null, extra.platformPhaseAt ?? null);
+  return !old || (old.state !== 'published' || state === 'published') && (old.state !== state || old.detail !== detail);
 }
 export function log(eid, p, action, result = '') {
   db.prepare('INSERT INTO logs (ts, episode_id, platform, action, result) VALUES (?,?,?,?,?)').run(now(), eid, p || '', action, String(result).slice(0, 2000));

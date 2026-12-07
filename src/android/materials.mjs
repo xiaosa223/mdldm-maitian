@@ -16,7 +16,7 @@ export function handoff(dir, project, id, code, diagnosis, screenshots = []) {
   const body = id === 'x' ? p.text ?? '' : p.body ?? p.desc ?? '';
   const topics = Array.isArray(p.topics) ? p.topics : Array.isArray(p.tags) ? p.tags : [];
   const editorBody = id === 'xhs' && topics.length ? `${body}\n${topics.map(topic => `#${String(topic).replace(/^#/, '')}`).join(' ')}` : body;
-  return { platform: id, code, diagnosis, covers, images, video, title, body, topics, editorBody, screenshots };
+  return { platform: id, code, diagnosis, covers, images, video, title, body, topics, editorBody, visibility: p.visibility ?? 'public', screenshots };
 }
 
 export function mediaPlan(dir, packet) {

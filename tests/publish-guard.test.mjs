@@ -28,6 +28,8 @@ function fixture(t) {
     manual: ['bilibili', 'douyin', 'xhs', 'channels'],
     web: { port: 0, key: 'secret-key' },
     driver: 'direct',
+    android: { accounts: { x: '@fixture', xhs: { name: '测试号', id: '1234567890' } } },
+    bilibiliAccounts: [{ id: 'default', uid: '42' }],
     publishTransport: { x: 'chrome', xhs: 'chrome' },
     site: { name: '知识站', enabled: true, base: 'https://example.com' },
   }));
@@ -41,8 +43,14 @@ function fixture(t) {
     export async function close() {}
     export async function busy() { return false; }
     export async function sleep() {}
-    export async function withTab(url) { call('withTab', [String(url)]); if (String(url).includes('scheduled_content')) throw new Error('scheduled down'); throw new Error('profile opened'); }
-    export async function evaluate() { throw new Error('browser'); }
+    export async function withBilibiliBrowser(_target, fn) { return fn(); }
+    export async function withTab(url, fn) { call('withTab', [String(url)]); if (String(url).includes('member.bilibili.com')) return fn(1); if (String(url).includes('scheduled_content')) throw new Error('scheduled down'); throw new Error('profile opened'); }
+    export async function evaluate(_tab, expr) {
+      if (expr.includes('draftInPage')) return { uid: '42', title: 'B站', desc: '正文', tags: [], category: '人工智能',
+        uploads: ['fixture.mp4\\n上传完成'], scheduled: false, visibility: '公开' };
+      if (expr.includes('uidInHeader')) return '42';
+      throw new Error('browser');
+    }
     export async function click() { throw new Error('browser'); }
     export async function adoptTabs() { call('adoptTabs', []); return []; }
     export async function screenshot() { return Buffer.alloc(0); }
@@ -98,7 +106,8 @@ function fixture(t) {
 function project(f, platforms, id = 'ep1') {
   const dir = path.join(f.dir, id);
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, 'publish.json'), JSON.stringify({ id, episode: 1, name: '测试期', platforms }));
+  if (platforms.bilibili) fs.writeFileSync(path.join(dir, 'fixture.mp4'), 'video');
+  fs.writeFileSync(path.join(dir, 'publish.json'), JSON.stringify({ id, episode: 1, name: '测试期', video: platforms.bilibili ? 'fixture.mp4' : undefined, platforms }));
   return dir;
 }
 
@@ -122,7 +131,7 @@ test('a failed online duplicate check holds the platform instead of uploading', 
     assert.match(tasks[id].detail, /--force/);
   }
   assert.match(tasks.youtube.detail, /Studio 列表没读到/);
-  assert.equal(tasks.bilibili.state, 'pending');
+  assert.equal(tasks.bilibili.state, 'failed');
   assert.equal(run.out.includes('secret-key'), false);
 });
 
@@ -201,7 +210,12 @@ test('instagram duplicate check does not treat a scheduled-page error as no dupl
   fs.writeFileSync(path.join(dir, 'package.json'), '{"type":"module"}');
   fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ web: { key: 'k' } }));
   fs.writeFileSync(path.join(dir, 'src/driver.mjs'), `
-    export async function evaluate() { throw new Error('browser'); }
+    export async function evaluate(_tab, expr) {
+      if (expr.includes('draftInPage')) return { uid: '42', title: 'B站', desc: '正文', tags: [], category: '人工智能',
+        uploads: ['fixture.mp4\\n上传完成'], scheduled: false, visibility: '公开' };
+      if (expr.includes('uidInHeader')) return '42';
+      throw new Error('browser');
+    }
     export async function sleep() {}
     export async function click() { throw new Error('browser'); }
     export async function withTab(url) { if (String(url).includes('scheduled_content')) throw new Error('scheduled down'); throw new Error('profile opened'); }
@@ -223,7 +237,7 @@ test('Bilibili and Chrome Xiaohongshu stay manual when the desktop manual list i
   const dir = project(f, { xhs: { title: '小红书', body: '图文' }, bilibili: { title: 'B站', desc: '正文' } });
   const result = await f.start(['run', dir], { TEST_FILLED: '1' }).done;
   assert.equal(result.code, 0, result.err);
-  assert.deepEqual(f.tasks().map(task => [task.platform, task.state]), [['bilibili', 'awaiting_user'], ['xhs', 'awaiting_user']]);
+  assert.deepEqual(f.tasks().map(task => [task.platform, task.state]), [['bilibili', 'handed_off'], ['xhs', 'awaiting_user']]);
   assert.equal(f.calls().some(c => c.name === 'click' || c.name === 'adoptTabs'), false);
   for (const id of ['bilibili', 'xhs']) {
     const submit = await f.start(['submit', 'ep1', id]).done;

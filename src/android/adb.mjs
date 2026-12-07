@@ -11,6 +11,7 @@ const SAFE_WORD = /^[A-Za-z0-9_./+=:-]+$/;
 const SHOT = '/sdcard/_shot.png';
 const TREE = '/sdcard/_maitian_ui.xml';
 export const MEDIA_DIR = '/sdcard/DCIM/MaitianMuse';
+const mediaPath = new RegExp(`^${MEDIA_DIR}/mm_[a-f0-9]{16}_[0-9]{2}\\.(?:png|jpg|jpeg|webp|mp4)$`);
 
 export class PhoneError extends Error {
   constructor(code, message) {
@@ -59,7 +60,7 @@ export function phone(config, run = execute) {
     await shell('ime', 'set', ime);
     if (await readIme() !== ime) throw new PhoneError('ime-readback', '输入法切换回读不一致');
   }
-  async function preflight({ allowAdbIme = false } = {}) {
+  async function displayState() {
     const state = (await adb(['get-state'])).trim();
     if (state !== 'device') throw diagnose({ stdout: state }, config.mode);
     await assertUnlocked();
@@ -70,11 +71,17 @@ export function phone(config, run = execute) {
     if (physical.length !== 1 || override.length > 1 || !size || size[0] >= size[1]) {
       throw new PhoneError('size-evidence', 'wm size 缺少唯一的竖屏 Physical/Override size 证据');
     }
+    return { width: size[0], height: size[1] };
+  }
+  async function originalIme() {
     const ime = await readIme();
-    if (!IME.test(ime) || (!allowAdbIme && ime === ADB_IME)) throw new PhoneError('ime-evidence', 'settings get secure default_input_method 未给出正常输入法组件；请人工确认原 IME');
+    if (!IME.test(ime) || ime === ADB_IME) throw new PhoneError('ime-evidence', 'settings get secure default_input_method 未给出正常输入法组件；请人工确认原 IME');
     const fallback = config.fallbackIme ?? DEFAULT_IME;
     if (!IME.test(fallback) || fallback === ADB_IME) throw new PhoneError('config', 'android.fallbackIme 必须是受控的正常输入法组件');
-    return { width: size[0], height: size[1], ime, fallback };
+    return { ime, fallback };
+  }
+  async function preflight() {
+    return { ...await displayState(), ...await originalIme() };
   }
   async function assertUnlocked() {
     const power = await shell('dumpsys', 'power');
@@ -100,6 +107,10 @@ export function phone(config, run = execute) {
 
   }
   async function artifact(remote, create, read) {
+    const existing = await shell('ls', '-a', '/sdcard');
+    if (existing.split(/\r?\n/).includes(remote.split('/').at(-1))) {
+      throw new PhoneError('cleanup', '设备已有同名临时文件，保留原文件并停止取证');
+    }
     try { await create(); return await read(); }
     finally {
       await shell('rm', '-f', remote);
@@ -108,7 +119,22 @@ export function phone(config, run = execute) {
     }
   }
   return {
-    preflight, assertUnlocked, readIme, setIme,
+    preflight, displayState, originalIme, assertUnlocked, readIme, setIme,
+    async assertWindow(pkg) {
+      const out = await shell('dumpsys', 'window', 'displays');
+      const current = [...out.matchAll(/^\s*mCurrentFocus=Window\{[^\r\n]*?\s([\w.]+)\/([\w.$]+)(?=\s|})/gm)];
+      if (current.length !== 1 || current[0][1] !== pkg) throw new PhoneError('window', '焦点窗口未唯一指向目标 App');
+    },
+    async assertInputConnection(pkg) {
+      const out = await shell('dumpsys', 'input_method');
+      const editor = [...out.matchAll(/^\s*mCurAttribute[=:](.*(?:\r?\n[ \t]+(?!m[A-Z])[^\r\n]+)*)/gm)];
+      const packages = editor.flatMap(match => [...match[0].matchAll(/\bpackageName=([\w.]+)/g)].map(value => value[1]));
+      const bound = /^\s*mBoundToMethod[=:]true\s*$/m.test(out) && !/^\s*mBoundToMethod[=:]false\s*$/m.test(out);
+      const method = [...out.matchAll(/^\s*mCurMethodId[=:]([^\s]+)\s*$/gm)];
+      if (!bound || packages.length !== 1 || packages[0] !== pkg || method.length !== 1 || method[0][1] !== ADB_IME || await readIme() !== ADB_IME) {
+        throw new PhoneError('ime-connection', '缺少 ADBKeyboard 已绑定目标编辑器的唯一连接证据');
+      }
+    },
     async restore(original) {
       try { await setIme(original.ime); }
       catch {
@@ -157,8 +183,17 @@ export function phone(config, run = execute) {
       await shell('am', 'broadcast', '-a', 'ADB_INPUT_B64', '-p', 'com.android.adbkeyboard', '--es', 'msg', Buffer.from(text).toString('base64'));
     },
     clear: () => shell('am', 'broadcast', '-a', 'ADB_CLEAR_TEXT', '-p', 'com.android.adbkeyboard'),
+    async removeMedia(remote) {
+      if (!mediaPath.test(remote)) throw new PhoneError('media', '远端素材文件名无效');
+      await assertUnlocked();
+      await shell('rm', '-f', remote);
+      const listed = await shell('ls', '-a', MEDIA_DIR);
+      if (listed.split(/\r?\n/).includes(remote.split('/').at(-1))) throw new PhoneError('cleanup', '本次素材删除回读失败');
+      await shell('am', 'broadcast', '-a', 'android.intent.action.MEDIA_SCANNER_SCAN_FILE', '-d', `file://${remote}`);
+    },
     async push(local, remote) {
-      if (!new RegExp(`^${MEDIA_DIR}/mm_[a-f0-9]{16}_[0-9]{2}\\.(?:png|jpg|jpeg|webp|mp4)$`).test(remote)) throw new PhoneError('media', '远端素材文件名无效');
+      if (!mediaPath.test(remote)) throw new PhoneError('media', '远端素材文件名无效');
+      await assertUnlocked();
       await shell('mkdir', '-p', MEDIA_DIR);
       await adb(['push', local, remote], 120_000);
       await shell('am', 'broadcast', '-a', 'android.intent.action.MEDIA_SCANNER_SCAN_FILE', '-d', `file://${remote}`);

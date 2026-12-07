@@ -52,15 +52,24 @@ const profile = (handle = 'test_handle', posts = [], bio = '') => [
   button('Edit profile', 50, 60), button('Compose post', 477, 1043),
   ...(posts.length ? posts : [{ text: 'No posts yet' }]),
 ];
-const row = (id, text, handle = 'test_handle', pinned = false) => ({ id: 'tweet', children: [
+const row = (id, text, handle = 'test_handle', pinned = false, publicEvidence = true) => ({ id: 'tweet', children: [
   { text: `@${handle}`, id: 'screen_name' },
   { text, id: 'tweet_text' },
   { text: `https://x.com/${handle}/status/${id}` },
   ...(pinned ? [{ text: 'Pinned' }] : []),
+  ...(publicEvidence ? [{ id: 'tweet_visibility', text: 'Public' },
+    { id: 'tweet_timestamp', text: new Date(Number((BigInt(id) >> 22n) + 1288834974657n)).toISOString() }] : []),
+] });
+const xhsBottom = () => ({ bounds: '[0,1112][540,1176]', children: [
+  { text: '首页', clickable: 'true', bounds: '[0,1112][108,1176]' },
+  { id: 'index_store', clickable: 'true', bounds: '[108,1112][216,1176]' },
+  { 'content-desc': '发布', clickable: 'true', bounds: '[216,1112][324,1176]' },
+  { text: '消息', clickable: 'true', bounds: '[324,1112][432,1176]' },
+  { 'content-desc': '我', clickable: 'true', bounds: '[432,1112][540,1176]' },
 ] });
 const xhsProfile = (id = '1234567890', name = '合成账号') => [
   { children: [{ text: name }, { text: `小红书号：${id}` }] },
-  button('编辑主页', 50, 60), button('创建笔记', 270, 1148), { text: '暂无笔记' },
+  button('编辑主页', 50, 60), xhsBottom(), { text: '暂无笔记' },
 ];
 const noteId = 'abcdef1234567890abcdef12';
 const noteUrl = `https://www.xiaohongshu.com/explore/${noteId}`;
@@ -100,9 +109,11 @@ function adbMock({ lock = 'showing=false', power = 'Awake', state = 'device', im
       const shell = c.slice(1);
       const key = shell.slice(0, 2).join(' ');
       if (key === 'dumpsys power') stdout = `mWakefulness=${power}\n`;
+      else if (key === 'dumpsys window' && shell[2] === 'displays') stdout = `mCurrentFocus=Window{abc u0 ${snapshot.pkg}/.App}`;
+      else if (key === 'dumpsys input_method') stdout = `mCurMethodId=${ime}\nmBoundToMethod=${!snapshot.brokenIme}\nmCurAttribute=EditorInfo packageName=${snapshot.pkg}\nmInputShown=false`;
       else if (key === 'dumpsys window') stdout = `  KeyguardServiceDelegate\n    ${lock}\n    inputRestricted=false\n`;
       else if (key === 'wm size') stdout = 'Physical size: 1080x2400\nOverride size: 540x1200\n';
-      else if (key === 'settings get') stdout = ime;
+      else if (key === 'settings get') stdout = snapshot.imeOverride ?? ime;
       else if (key === 'ime set' && !(failRestore && shell[2] !== ADB_IME)) ime = shell[2];
       else if (shell[0] === 'screencap') files.add(shell.at(-1));
       else if (key === 'rm -f' && !sticky) files.delete(shell[2]);
@@ -174,11 +185,18 @@ for (const options of [{}, { failPull: true }, { sticky: true }]) test(`screensh
   if (!options.sticky) assert.equal(mock.files.has('/sdcard/_shot.png'), false);
 });
 
-function flowFixture(t, platform, { video = false, wrong = false, ignored = 0, failRestore = false, duplicate = false,
-  failHome = false, failTap = false, note = {} } = {}) {
+const xHome = () => [{ id: 'MainLanding', children: [{ id: 'scaffold_home_tabbed', children: [
+  button('', 45, 104, { 'content-desc': '显示导航栏' }),
+  button('', 478, 1034, { children: [{ 'content-desc': '发帖' }] }),
+] }] }];
+
+function flowFixture(t, platform, { video = false, wrong = false, ignored = 0, failRestore = false, duplicate = false, homeEntry = false,
+  failHome = false, failTap = false, note = {}, publicX = true, oldDraft = false, brokenIme = false } = {}) {
   const dir = directory(t);
   const mock = adbMock({ failRestore, ime: failRestore ? 'com.example.ime/.Keyboard' : DEFAULT_IME });
   const snap = mock.snapshot;
+  snap.brokenIme = brokenIme;
+  if (oldDraft) snap.body = '原有内容';
   const project = { version: 1, platforms: { [platform]: platform === 'x' ? { text: '离线文案\n第二行' } : { title: '离线标题', body: '离线正文', topics: ['话题'], covers: ['cover.png'], ...(video ? { video: 'movie.mp4' } : { mode: 'images', images: ['b.png', 'c.png'] }) } } };
   if (platform === 'xhs') for (const name of ['cover.png', 'b.png', 'c.png', 'movie.mp4']) fs.writeFileSync(path.join(dir, name), 'fixture');
   let journal, submitCount = 0;
@@ -186,15 +204,15 @@ function flowFixture(t, platform, { video = false, wrong = false, ignored = 0, f
   const base = row(snowflake(Date.now() - 90_000), '原有帖子', 'test_handle', true);
   const set = scene => { snap.scene = scene; snap.focus = ''; };
   snap.onLaunch = target => { snap.pkg = target; set('feed'); };
-  const sends = () => button(platform === 'x' ? 'Post' : snap.sendLabel || '发布笔记', 479, 105, { enabled: String(!!snap.body) });
+  const sends = () => button(platform === 'x' ? 'Post' : snap.sendLabel || '发布笔记', 479, 105, { enabled: String(!!snap.body || !!snap.forceSend) });
   const picker = cover => [...mock.files].map(remote => path.basename(remote)).filter(name => /mm_/.test(name) && (cover ? !name.endsWith('.mp4') : video ? name.endsWith('.mp4') : true)).map((name, i) => button(name, 90 + i * 100, 300, { selected: String(selections.has(name)) }));
-  let publishedAt;
+  let publishedAt, postedId = snowflake(Date.now());
   const fullNote = () => ({ id: 'note_detail', children: noteFields({
     permalink: noteUrl, author_id: config.accounts.xhs.id, author_name: config.accounts.xhs.name,
     title: snap.title, body: snap.body, published_at: publishedAt, visibility: '公开', ...note,
   }) });
   snap.tree = () => xml(platform, ({
-    feed: [button(platform === 'x' ? 'Show navigation menu' : '我', 48, 40)],
+    feed: platform === 'xhs' ? [xhsBottom()] : homeEntry ? xHome() : [button('Show navigation menu', 48, 40)],
     drawer: [{ children: [{ text: wrong ? '@other_handle' : '@test_handle' }, { children: [button('Profile', 55, 400)] }] }],
     profile: platform === 'x' ? profile('test_handle', [base]) : xhsProfile(wrong ? '9999999999' : '1234567890'),
     menu: [button('从相册选择', 270, 839)],
@@ -202,17 +220,18 @@ function flowFixture(t, platform, { video = false, wrong = false, ignored = 0, f
     preview: [button('下一步', 460, 1138)],
     cover: [...picker(true), button('完成', 460, 1138)],
     editor: [
-      ...(platform === 'xhs' ? [field('title_input', snap.title || '添加标题', 200, 300, snap.focus === 'title'), button('编辑封面', 60, 100), xhsComposer(snap.composerId, snap.associated)] : [{ id: 'composer_header', children: [{ id: 'composer_account', text: '@test_handle' }] }]),
-      field(platform === 'x' ? 'composer_text' : 'content_input', snap.body || (platform === 'x' ? '发生了什么？' : '添加正文'), platform === 'x' ? 200 : 150, platform === 'x' ? 180 : 350, snap.focus === 'body'),
+      ...(platform === 'xhs' ? [field('title_input', snap.title || '', 200, 300, snap.focus === 'title'), button('编辑封面', 60, 100), xhsComposer(snap.composerId, snap.associated)] : [{ id: 'composer_header', children: [{ id: 'composer_account', text: '@test_handle' }] }]),
+      field(platform === 'x' ? 'composer_text' : 'content_input', snap.body || '', platform === 'x' ? 200 : 150, platform === 'x' ? 180 : 350, snap.focus === 'body'),
       sends(),
       ...(snap.scheduled ? [button('定时发布', 220, 110, { checked: 'true' })] : []),
     ],
     duplicate: [{ text: '帖子未发送 — 你已经发过这条了' }, button('确定', 50, 60)],
-    posted: platform === 'xhs' ? [...xhsProfile().slice(0, -1), xhsCard()] : profile('test_handle', [base, row(snowflake(Date.now() - 1), project.platforms.x?.text)]),
+    posted: platform === 'xhs' ? [...xhsProfile().slice(0, -1), xhsCard()] : profile('test_handle', [base, row(postedId, project.platforms.x?.text, 'test_handle', false, publicX)]),
     detail: [fullNote()],
     final: [],
   })[snap.scene] || []);
   snap.onInput = shell => {
+    if (shell.includes('KEYCODE_BACK')) { set('feed'); return; }
     if (shell.includes('KEYCODE_HOME')) {
       if (!failHome) { snap.pkg = 'launcher'; set('final'); }
       return;
@@ -220,7 +239,7 @@ function flowFixture(t, platform, { video = false, wrong = false, ignored = 0, f
     const [x, y] = shell.slice(2, 4).map(Number);
     touches[snap.scene] = (touches[snap.scene] || 0) + 1;
     if (snap.scene === 'feed' && touches.feed <= ignored) return;
-    if (snap.scene === 'feed') return set(platform === 'x' ? 'drawer' : submitCount ? 'posted' : 'profile');
+    if (snap.scene === 'feed') return set(platform === 'x' ? homeEntry && y > 1000 ? 'editor' : 'drawer' : submitCount ? 'posted' : 'profile');
     if (snap.scene === 'drawer') return set('profile');
     if (snap.scene === 'profile') return set(platform === 'x' ? 'editor' : 'menu');
     if (snap.scene === 'menu') return set('picker');
@@ -235,6 +254,7 @@ function flowFixture(t, platform, { video = false, wrong = false, ignored = 0, f
       if (x > 400) {
         submitCount++;
         publishedAt = new Date().toISOString();
+        postedId = snowflake(Date.parse(publishedAt));
         set(duplicate ? 'duplicate' : 'posted');
         if (failTap) throw new Error('ADB result lost');
         return;
@@ -247,6 +267,7 @@ function flowFixture(t, platform, { video = false, wrong = false, ignored = 0, f
   };
   snap.onBroadcast = shell => {
     if (shell.includes('ADB_INPUT_B64')) snap[snap.focus] = Buffer.from(shell.at(-1), 'base64').toString();
+    if (shell.includes('ADB_CLEAR_TEXT')) snap[snap.focus] = '';
   };
   const step = opts => advanceAndroid({ device: mock.device, config, dir, project, id: platform, journal: structuredClone(journal), save: val => { journal = structuredClone(val); }, wait: async () => {}, ...opts });
   const progress = async (opts, max = 40) => {
@@ -260,6 +281,31 @@ function flowFixture(t, platform, { video = false, wrong = false, ignored = 0, f
   };
   return { dir, mock, snap, project, step, progress, touches, selections, submitCount: () => submitCount, journal: () => journal };
 }
+
+test('X opens the home floating plus after checking the drawer account, and holds submit without a profile baseline', async t => {
+  const f = flowFixture(t, 'x', { homeEntry: true });
+  const draft = await f.progress();
+  assert.equal(draft.code, 'draft', draft.diagnosis);
+  assert.equal(f.touches.drawer, undefined);
+  assert.equal(f.touches.profile, undefined);
+  assert.equal(f.touches.feed, 2);
+  assert.equal((await f.step({ submit: true })).code, 'submit-held');
+  assert.equal(f.submitCount(), 0);
+});
+
+test('XHS chooses the red plus in the bottom bar even with a separate campaign CTA', async t => {
+  const f = flowFixture(t, 'xhs');
+  const tree = f.snap.tree;
+  f.snap.tree = () => {
+    if (f.snap.scene !== 'profile') return tree();
+    return xml('xhs', [...xhsProfile(), button('去发布', 455, 690), button('创建笔记', 220, 500)]);
+  };
+  const draft = await f.progress();
+  assert.equal(draft.code, 'draft', draft.diagnosis);
+  const gestures = f.mock.calls.filter(c => c.includes('swipe'));
+  assert.ok(gestures.some(c => Number(c[3]) > 216 && Number(c[3]) < 324 && Number(c[4]) > 1112));
+  assert.ok(!gestures.some(c => c[3] === '220' || c[3] === '455'));
+});
 
 for (const video of [false, true]) test(`XHS ${video ? 'video + cover' : 'ordered multi-image'} prefills and never taps publish`, async t => {
   const f = flowFixture(t, 'xhs', { video });
@@ -354,7 +400,7 @@ test('XHS refuses changed active composer account after draft inspection', async
   const result = await f.step({ submit: true, review });
   assert.equal(result.code, 'account', result.diagnosis);
   assert.equal(f.submitCount(), 0);
-  assert.equal(f.snap.scene, 'final');
+  assert.equal(f.snap.scene, 'editor');
 });
 
 test('XHS refuses a scheduled editor or generic publish control', async t => {
@@ -471,6 +517,7 @@ const values = {
  'get-state': 'device',
  'shell dumpsys power': 'mWakefulness=Awake',
  'shell dumpsys window policy': 'KeyguardServiceDelegate:\\n   showing=false\\n   inputRestricted=false',
+ 'shell dumpsys window displays': 'mCurrentFocus=Window{a u0 com.xingin.xhs/.Home}',
  'shell wm size': 'Physical size: 1080x2400\\nOverride size: 540x1200',
  'shell settings get secure default_input_method': '${DEFAULT_IME}',
  'shell dumpsys activity activities': 'topResumedActivity=ActivityRecord{a u0 ' + (scene === 'home' ? 'com.android.launcher' : 'com.xingin.xhs') + '/.Home t1}',
@@ -550,13 +597,13 @@ test('real hub XHS submission requires platform authorization on each step and p
   assert.equal(readHandoff(submit('--authorize-xhs', '--review', third.review)).code, 'step');
   assert.equal(readHandoff(submit('--authorize-xhs', '--review', third.review)).code, 'submit-held');
   assert.equal(f.readCalls().filter(call => call.includes('swipe')).length, 1);
-  assert.equal(f.db(db => db.prepare("SELECT state FROM tasks WHERE platform = 'xhs'").get().state), 'awaiting_user');
+  assert.equal(f.db(db => db.prepare("SELECT state FROM tasks WHERE platform = 'xhs'").get().state), 'verification_pending');
   assert.equal(f.run('mark', 'ep1', 'xhs', 'published', '--url', noteUrl).status, 1);
   const settings = fs.readFileSync(f.configFile, 'utf8');
   fs.writeFileSync(f.configFile, JSON.stringify({ ...JSON.parse(settings), publishTransport: { xhs: 'chrome' } }));
   assert.equal(f.run('mark', 'ep1', 'xhs', 'published', '--url', noteUrl).status, 1);
   assert.equal(f.run('sync', 'ep1').status, 0);
-  assert.equal(f.db(db => db.prepare("SELECT state FROM tasks WHERE platform = 'xhs'").get().state), 'awaiting_user');
+  assert.equal(f.db(db => db.prepare("SELECT state FROM tasks WHERE platform = 'xhs'").get().state), 'verification_pending');
   fs.writeFileSync(f.configFile, settings);
   f.show('posted', [...xhsProfile().slice(0, -1), xhsCard()]);
   const publishedAt = new Date().toISOString();
@@ -570,7 +617,7 @@ test('real hub XHS submission requires platform authorization on each step and p
   assert.equal(verify('--review', verify().review).code, 'published');
   const publishedBjt = new Date(Date.parse(publishedAt) + 8 * 3600_000).toISOString().slice(0, 19).replace('T', ' ');
   assert.deepEqual({ ...f.db(db => db.prepare("SELECT state, url, published_at FROM tasks WHERE platform = 'xhs'").get()) },
-    { state: 'published', url: noteUrl, published_at: publishedBjt });
+    { state: 'published', url: noteUrl, published_at: publishedAt });
   assert.equal(JSON.parse(fs.readFileSync(projectFile, 'utf8')).platforms.xhs.published_at, publishedBjt);
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.dir, '发布记录.json'), 'utf8')).platforms.xhs.publishedAt, publishedAt);
 });
@@ -680,4 +727,94 @@ test('make-publish extracts image lists and blocks inline domestic asset copy', 
   const bad = run('**配图文案：**\n加微信');
   assert.equal(bad.status, 1);
   assert.match(bad.stdout, /xhs imageText/);
+});
+
+test('X owned post lacking explicit public evidence stays pending after one gesture', async t => {
+  const f = flowFixture(t, 'x', { publicX: false });
+  assert.equal((await f.progress()).code, 'draft');
+  assert.equal((await f.progress({ submit: true })).code, 'submit-held');
+  const id = snowflake(Date.now());
+  f.snap.tree = () => xml('x', profile('test_handle', [row(id, f.project.platforms.x.text, 'test_handle', false, false)]));
+  const result = await f.progress({ verify: true });
+  assert.equal(result.code, 'verification_pending');
+  assert.equal(f.submitCount(), 1);
+});
+
+for (const platform of ['x', 'xhs']) test(`${platform} blank-start draft clears its own fields and files and returns HOME`, async t => {
+  const f = flowFixture(t, platform);
+  assert.equal((await f.progress()).code, 'draft');
+  const unrelated = '/sdcard/DCIM/MaitianMuse/keep.png';
+  f.mock.files.add(unrelated);
+  const result = await f.progress({ discard: true });
+  assert.equal(result.code, 'discarded', result.diagnosis);
+  if (platform === 'xhs') assert.equal(f.snap.title, '');
+  assert.equal(f.snap.body, '');
+  assert.equal(f.snap.scene, 'final');
+  assert.equal(f.mock.currentIme(), DEFAULT_IME);
+  assert.deepEqual([...f.mock.files], [unrelated]);
+  assert.equal(f.mock.calls.filter(c => c.includes('ADB_CLEAR_TEXT')).length, platform === 'x' ? 1 : 2);
+  assert.equal(f.submitCount(), 0);
+});
+
+test('existing draft and missing IME connection stop before writing', async t => {
+  const existing = flowFixture(t, 'x', { oldDraft: true });
+  assert.match((await existing.progress()).code, /^(touch|editor)$/);
+  assert.equal(existing.snap.body, '原有内容');
+  const disconnected = flowFixture(t, 'x', { brokenIme: true });
+  assert.equal((await disconnected.progress()).code, 'ime-connection');
+  assert.equal(disconnected.mock.calls.some(c => c.includes('ADB_INPUT_B64')), false);
+  assert.equal(disconnected.mock.currentIme(), DEFAULT_IME);
+});
+
+test('XHS album navigation proceeds without a known default IME', async t => {
+  const f = flowFixture(t, 'xhs');
+  for (let i = 0; i < 8 && f.journal()?.stage !== 'album'; i++) {
+    const review = await f.step();
+    assert.equal(review.code, 'review', review.diagnosis);
+    assert.equal((await f.step({ review: review.review })).code, 'step');
+  }
+  assert.equal(f.journal()?.stage, 'album');
+  f.snap.imeOverride = 'null';
+  const review = await f.step();
+  assert.equal(review.code, 'review', review.diagnosis);
+  const next = await f.step({ review: review.review });
+  assert.equal(next.stage, 'picker', next.diagnosis);
+  assert.equal(f.mock.calls.some(c => c[1] === 'ime'), false);
+});
+
+test('X own profile opens a new editor for a draft even if timeline omits permalinks', async t => {
+  const f = flowFixture(t, 'x');
+  const tree = f.snap.tree;
+  f.snap.tree = () => f.snap.scene === 'profile'
+    ? xml('x', profile('test_handle', [{ id: 'tweet', children: [{ id: 'tweet_text', text: '既有作品' }] }]))
+    : tree();
+  const result = await f.progress();
+  assert.equal(result.code, 'draft', result.diagnosis);
+  assert.equal(f.journal().baseline, undefined);
+  assert.equal((await f.step({ submit: true })).code, 'submit-held');
+});
+
+test('X native own profile anchors the handle to the edit action and scopes the new composer', async t => {
+  const f = flowFixture(t, 'x');
+  const tree = f.snap.tree;
+  f.snap.tree = () => f.snap.scene === 'profile' ? xml('x', [
+    { id: 'UserProfileScreen', children: [
+      { children: [{ text: '@test_handle' }, button('编辑个人资料', 50, 60)] },
+      button('发帖', 477, 1043),
+      { id: 'timeline_post', children: [{ text: '@unrelated' }] },
+    ] },
+  ]) : tree();
+  assert.equal((await f.progress()).code, 'draft');
+  assert.equal(f.submitCount(), 0);
+});
+
+test('X discard remains in the empty editor if the final action still looks active', async t => {
+  const f = flowFixture(t, 'x');
+  assert.equal((await f.progress()).code, 'draft');
+  f.snap.forceSend = true;
+  const result = await f.progress({ discard: true });
+  assert.equal(result.code, 'editor');
+  assert.match(result.diagnosis, /已禁用/);
+  assert.equal(f.snap.scene, 'editor');
+  assert.equal(f.submitCount(), 0);
 });

@@ -10,7 +10,7 @@
 | 麦田本体（本仓库） | `src/` | 调度、任务状态、防重、取链接、采数据、网页大屏、飞书通知 |
 | 麦田发布助手 | 独立仓库 / Chrome 商店插件 `eaaipbilkhibicihiollecmbpneikpnj` | 各平台上传页的填写适配器。本仓库**不包含**填写逻辑 |
 
-链路：成片 → skill 写发布素材 → `make-publish.mjs` 生成 `publish.json` → `validate.mjs` 校验 → `hub plan` 登记 → `hub run` 分批填写 → 国内平台停在「待你点发布」→ 守护进程到点取链接 → 每天采流量和粉丝 → `web.mjs` 大屏 + `feishu.mjs` 卡片。
+链路：成片 → skill 写发布素材 → `make-publish.mjs` 生成 `publish.json` → `validate.mjs` 校验 → `hub plan` 登记 → `hub run` 分批填写 → 按平台确认发布 → 取链接 → 每天采流量和粉丝 → `web.mjs` 大屏 + `feishu.mjs` 卡片。
 
 ## 命令
 
@@ -26,6 +26,7 @@ node src/init.mjs                               # 交互式安装向导（会改
 node src/hub.mjs doctor [--only a,b] [--quiet]  # 只检查登录态，不上传、不填写
 node src/hub.mjs plan [工程目录]
 node src/hub.mjs run <工程目录> [--only x,zsz] [--force] [--now]
+node src/hub.mjs submit <id> xhs --authorize-xhs [--review SHA]
 node src/hub.mjs status [id] [--logs]
 node src/hub.mjs sync <id> [--only a,b]
 node src/hub.mjs mark <id> <平台> <状态> [备注] [--url 链接]
@@ -52,7 +53,7 @@ node src/validate.mjs <工程目录>
 
 浏览器驱动在 `src/driver.mjs`：默认 `driver: direct`，用 `src/chrome-shim.mjs` 在 Node 里模拟插件要的 `chrome.tabs` / `chrome.debugger`，再动态 `import` 插件目录里的 `lib/publish.js`。`driver: plugin` 则走 `src/bridge.mjs` 的开发桥。插件目录由 `src/plugin.mjs` 决定：`plugin: store`（默认）读专用 Chrome 资料目录里商店版的最新版本；`plugin: local` 用 `pluginDir`。字段字数、禁词、封面规则也从插件的 `lib/bundle.js` 来，`validate.mjs` 只额外检查成片 faststart（moov 在文件头）。改「某个平台怎么填表」不在本仓库，在发布助手里。
 
-平台 id：`bilibili`、`douyin`、`xhs`、`channels`、`youtube`、`x`、`instagram`、`threads`，自有站点是 `zsz`。`config.auto` 里的平台回读核对后自动提交一次；`config.manual`（国内四家）填完停在 `awaiting_user`，最后一下留给人点。`config.batches` 控制上传批次，一次传太多会抢带宽。账号作品流量（`account-*.mjs`、`hub metrics-accounts`）和发布工程是两套数据，采集不会创建待发布任务。B 站副号只在 `bilibiliAccounts` 里，不参与发布。
+平台 id：`bilibili`、`douyin`、`xhs`、`channels`、`youtube`、`x`、`instagram`、`threads`，自有站点是 `zsz`。适用的 Chrome 平台由 `config.auto` 启用回读后提交。人工平台填写后进入 `awaiting_user`。`config.batches` 控制上传批次，一次传太多会抢带宽。账号作品流量（`account-*.mjs`、`hub metrics-accounts`）和发布工程是两套数据，采集不会创建待发布任务。B 站副号只在 `bilibiliAccounts` 里，不参与发布。
 
 可选扩展：`src/*.local.mjs` 被 gitignore。`examples/wechat/` 是公众号接入示例（非官方，页面里直接调后台接口、只建草稿）。只有 `config.batches` 含 `wechat` 时，`hub.mjs` / `web.mjs` 才会把它登记进平台列表。复制示例后用 `node src/hub.local.mjs` 代替 `hub.mjs`。
 
@@ -61,6 +62,6 @@ node src/validate.mjs <工程目录>
 ## 改代码时注意
 
 - 一个改动只做一件事。平台规则要同时对上三处：发布助手的 `PLATFORMS`、本仓库 `make-publish.mjs` 的字段提取、`skills/maitian-publish/SKILL.md` 的写法。采集器在 `src/metrics.mjs` 的 `collectors` 和 `src/followers.mjs`；新平台还要登记 `hub.mjs` 的 `ALL_IDS` / `LOGIN_PAGES` 和 `db.mjs` 的 `NAMES`。
-- 国内平台只填写、不点最终发布。小红书只读已渲染内容，不在页面里直接调它的接口。
+- B 站与桌面小红书保留人工提交。Android 小红书仅在 owner 明确授权本期立即发布、当前主账号与素材截图复核、纯净文案校验通过后，由 Codex 点击一次当前编辑页的「发布笔记」。网页、排期、守护进程、草稿与显式人工模式均不提交。点击前落盘防重，点击后核验本人主页的具体公开笔记。小红书只使用已渲染界面。
 - 网页改动在 `src/web.mjs`（路由和数据）和 `src/web/board.html`、`pages.html`、`mt.js`、`mt.css`。页面口令是 `web.key`，没有口令的请求一律 401。默认只绑本机，启动日志不打印口令。
 - 测试用 `node:test` + `node:assert/strict`。会碰本机已装插件或真实 `config.json` 的用例，用临时 `MAITIAN_CONFIG` / `MAITIAN_DB` 隔开。

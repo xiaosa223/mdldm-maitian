@@ -4,6 +4,8 @@ import { pathToFileURL } from 'node:url';
 import { config } from './feishu.mjs';
 import * as bridge from './bridge.mjs';
 import { pluginDir, pluginInfo } from './plugin.mjs';
+import { assertDomestic } from './publish-content.mjs';
+import { publishTransport } from './targets.mjs';
 
 export const mode = (process.env.HUB_DRIVER || config.driver || 'direct');
 export const sleep = bridge.sleep;
@@ -40,6 +42,8 @@ const tooOld = (id) => { const p = pluginInfo(); return `麦田发布助手 ${p.
 
 // 跑一批平台；onState(st) 在每次状态变化时调用，st = {id, status, logs, tabId}
 export async function runBatch(project, batch, onState, onStall) {
+  if (batch.some(id => publishTransport(config, id) !== 'chrome')) throw new Error('Android 平台必须经 Hub 截图复核步骤，不能交给 Chrome 填写');
+  assertDomestic(project.data, path.resolve(config.rootPath, project.dir), batch);
   if (mode !== 'plugin') {
     const { pub } = await load();
     const [ok, missing] = split(pub, batch);

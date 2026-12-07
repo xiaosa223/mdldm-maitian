@@ -2,14 +2,56 @@
 // 字段规则来自麦田发布助手的 lib/bundle.js，跟着插件一起更新。
 import fs from 'node:fs'; import path from 'node:path'; import { pathToFileURL } from 'node:url';
 import { pluginDir } from './plugin.mjs';
+import { config } from './feishu.mjs';
+import { publishTransport } from './targets.mjs';
+import { domesticErrors } from './publish-content.mjs';
 
-export async function validateProject(dir) {
-  const { validate, PLATFORMS, len } = await import(pathToFileURL(path.join(pluginDir(), 'lib', 'bundle.js')).href);
+export async function validateFields(project, files, dir, ids = Object.keys(project.platforms || {})) {
+  const selected = Object.fromEntries(Object.entries(project.platforms || {}).filter(([id]) => ids.includes(id)));
+  const chrome = Object.fromEntries(Object.entries(selected).filter(([id]) => publishTransport(config, id) === 'chrome'));
+  let rules = {}, errors = domesticErrors(project, dir, ids), warnings = [];
+  if (Object.keys(chrome).length) {
+    rules = await import(pathToFileURL(path.join(pluginDir(), 'lib', 'bundle.js')).href);
+    const checked = rules.validate({ ...project, platforms: chrome }, files);
+    errors.push(...checked.errors);
+    warnings.push(...checked.warnings);
+  }
+  for (const [id, p] of Object.entries(selected)) {
+    if (Object.hasOwn(chrome, id) || p.skip) continue;
+    const check = (field, max) => {
+      if (typeof p[field] !== 'string' || !p[field].trim() || [...p[field]].length > max) errors.push(`${id} ${field} 必须为 1–${max} 字`);
+    };
+    if (id === 'xhs') {
+      check('title', 20); check('body', 1000);
+      if (p.mode && !['images', 'video'].includes(p.mode)) errors.push('xhs mode 必须是 images 或 video');
+      if (p.topics !== undefined && (!Array.isArray(p.topics) || p.topics.length > 10 || p.topics.some(t => typeof t !== 'string' || !t.trim()))) errors.push('xhs topics 必须是至多 10 个非空文字话题');
+    } else check('text', 280);
+    for (const key of ['covers', 'images']) {
+      if (p[key] !== undefined && (!Array.isArray(p[key]) || p[key].some(ref => typeof ref !== 'string' || !ref))) errors.push(`${id} ${key} 必须是素材引用列表`);
+    }
+    const refs = [
+      ...(Array.isArray(p.covers) ? p.covers.map(ref => project.covers?.[ref] || ref) : []),
+      ...(Array.isArray(p.images) ? p.images : []),
+      ...(p.mode === 'images' ? [] : [p.video || project.video].filter(Boolean)),
+    ];
+    if (id === 'xhs' && !refs.length) errors.push('xhs 需要图片或视频');
+    if (id === 'xhs' && p.mode === 'video' && !(p.video || project.video)) errors.push('xhs 视频模式需要指定视频');
+    if (refs.some(ref => !files.has(ref))) errors.push(`${id} 有素材引用在工程内找不到`);
+  }
+  return { errors, warnings, rules };
+}
+
+export async function validateProject(dir, ids) {
   const b = JSON.parse(fs.readFileSync(path.join(dir, 'publish.json'), 'utf8'));
   const files = new Set();
-  const walk = (d) => fs.readdirSync(d).forEach(n => { const p = path.join(d, n); fs.statSync(p).isDirectory() ? walk(p) : files.add(path.relative(dir, p).split(path.sep).join('/')); });
+  const walk = (d) => fs.readdirSync(d, { withFileTypes: true }).forEach(entry => {
+    const p = path.join(d, entry.name);
+    if (entry.isDirectory() && entry.name !== '发布档案') walk(p);
+    if (entry.isFile()) files.add(path.relative(dir, p).split(path.sep).join('/'));
+  });
   walk(dir);
-  const { errors, warnings } = validate(b, files);
+  const { errors, warnings, rules } = await validateFields(b, files, dir, ids);
+  const { PLATFORMS = {}, len } = rules;
   // moov 必须在文件头，否则小红书报「无视频流信息」、抖音不出表单
   if (b.video && files.has(b.video)) {
     try {

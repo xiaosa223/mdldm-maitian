@@ -55,3 +55,10 @@ export function settingsView(cfg) {
   return { platforms: Object.entries(PLATFORM_NAMES).map(([id, name]) => ({ id, name: id === 'zsz' ? (cfg.site?.name || name) : name, available: id !== 'zsz' || !!cfg.site?.base, enabled: enabled.includes(id) })), enabledPlatforms: enabled,
     bilibiliAccounts: accountsOf(cfg).filter(a => !a.removed).map(({ id, name, uid, enabled }) => ({ id, name, uid, enabled })), driver: process.env.HUB_DRIVER || cfg.driver || 'direct' };
 }
+
+export function publishTransport(cfg, id) {
+  if (id !== 'xhs' && id !== 'x') return 'chrome';
+  const transport = cfg.publishTransport?.[id] ?? 'android';
+  if (transport !== 'android' && transport !== 'chrome') throw new Error(`${id} 发布驱动必须是 android 或 chrome`);
+  return transport;
+}

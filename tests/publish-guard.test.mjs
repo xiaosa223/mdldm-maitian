@@ -28,6 +28,7 @@ function fixture(t) {
     manual: ['bilibili', 'douyin', 'xhs', 'channels'],
     web: { port: 0, key: 'secret-key' },
     driver: 'direct',
+    publishTransport: { x: 'chrome', xhs: 'chrome' },
     site: { name: '知识站', enabled: true, base: 'https://example.com' },
   }));
   fs.writeFileSync(path.join(dir, 'src/validate.mjs'), 'export async function validateProject(){ return { ok:true, errors:[], warnings:[], text:"ok" }; }\n');
@@ -48,8 +49,9 @@ function fixture(t) {
     export async function checkLogin(ids) { call('checkLogin', ids); return Object.fromEntries(ids.map((id) => [id, { ok: true }])); }
     export async function links() { return {}; }
     export async function openForLogin() {}
-    export async function runBatch(project, batch) {
+    export async function runBatch(project, batch, onState) {
       call('runBatch', batch);
+      if (process.env.TEST_FILLED) for (const id of batch) onState({ id, status: '已填写', tabId: 1 });
       if (process.env.TEST_WAIT) while (!fs.existsSync(process.env.TEST_RELEASE)) await new Promise((r) => setTimeout(r, 15));
       return {};
     }
@@ -135,7 +137,7 @@ test('a clean duplicate check still uploads, and a real hit does not', async (t)
   assert.equal(hit.code, 0, hit.err);
   assert.equal(batchesOf(f).some((batch) => batch.includes('x') && batch.length === 1 && f.calls().length > 2), true);
   const tasks = f.tasks().filter((row) => row.platform === 'x');
-  assert.equal(tasks.find((row) => row.detail === '已有').state, 'published');
+  assert.equal(tasks.find((row) => /已有相同正文/.test(row.detail)).state, 'awaiting_user');
   assert.equal(batchesOf(f).flat().filter((id) => id === 'x').length, 1);
 });
 
@@ -174,7 +176,7 @@ test('hub run and hub submit share one cross-process lock and a crash lets the n
   assert.ok(batchesOf(f).length >= 2);
 });
 
-test('hub submit stops when the duplicate check fails', async (t) => {
+test('legacy Chrome X submit is held for owner review', async (t) => {
   const f = fixture(t);
   const dir = project(f, { x: { text: 'hello' } });
   const seeded = spawnSync(process.execPath, ['--input-type=module', '-e', `
@@ -186,10 +188,9 @@ test('hub submit stops when the duplicate check fails', async (t) => {
   assert.equal(seeded.status, 0, seeded.stderr);
   const submit = await f.start(['submit', 'ep1', 'x'], { TEST_CHECKS: JSON.stringify({ x: 'throw' }) }).done;
   assert.equal(submit.code, 1, submit.out);
-  assert.match(submit.err, /查重失败/);
+  assert.match(submit.err, /Chrome 编辑器交给 owner/);
   const task = f.tasks().find((row) => row.platform === 'x');
-  assert.equal(task.state, 'awaiting_user');
-  assert.match(task.detail, /没有提交/);
+  assert.equal(task.state, 'filled');
   assert.equal(f.calls().some((c) => c.name === 'adoptTabs'), false);
 });
 
@@ -213,4 +214,20 @@ test('instagram duplicate check does not treat a scheduled-page error as no dupl
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /THREW scheduled down/);
   assert.equal(result.stdout.includes('profile opened'), false);
+});
+
+test('Bilibili and Chrome Xiaohongshu stay manual when the desktop manual list is empty', async t => {
+  const f = fixture(t);
+  const cfg = JSON.parse(fs.readFileSync(f.env.MAITIAN_CONFIG, 'utf8'));
+  fs.writeFileSync(f.env.MAITIAN_CONFIG, JSON.stringify({ ...cfg, manual: [], auto: ['bilibili', 'xhs'] }));
+  const dir = project(f, { xhs: { title: '小红书', body: '图文' }, bilibili: { title: 'B站', desc: '正文' } });
+  const result = await f.start(['run', dir], { TEST_FILLED: '1' }).done;
+  assert.equal(result.code, 0, result.err);
+  assert.deepEqual(f.tasks().map(task => [task.platform, task.state]), [['bilibili', 'awaiting_user'], ['xhs', 'awaiting_user']]);
+  assert.equal(f.calls().some(c => c.name === 'click' || c.name === 'adoptTabs'), false);
+  for (const id of ['bilibili', 'xhs']) {
+    const submit = await f.start(['submit', 'ep1', id]).done;
+    assert.equal(submit.code, 1);
+    assert.match(submit.err, /国内平台由你自己点发布/);
+  }
 });

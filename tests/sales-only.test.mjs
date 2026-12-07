@@ -124,7 +124,7 @@ test('daemon ignores stored zsz pending, scheduled and waiting tasks', t => {
   const before = tasks(f); const r = f.run('daemon'); assert.match(r.stderr, /TEST_DAEMON_STOP/);
   noCourseCalls(f); assert.deepEqual(tasks(f), before);
 });
-test('daily routine checks preserve separate publication windows for a pending course and X article', t => {
+test('daily routine checks preserve the course window without launching legacy X publication', t => {
   const f = fixture(t, 'custom');
   const later = new Date(Date.now() + 12 * 3600000).toLocaleTimeString('en-GB', {timeZone:'Asia/Shanghai'}).slice(0, 5);
   const daily = { mode: 'daily', times: [later] };
@@ -151,7 +151,7 @@ test('daily routine checks preserve separate publication windows for a pending c
     };
     require('node:module').syncBuiltinESMExports();
   `);
-  f.env.NODE_OPTIONS = '--require ' + JSON.stringify(shim);
+  f.env.NODE_OPTIONS = [f.env.NODE_OPTIONS, '--require ' + JSON.stringify(shim)].filter(Boolean).join(' ');
   function runPass() {
     const r = f.run('daemon'); assert.match(r.stderr, /TEST_DAEMON_STOP/);
     const d = f.db();
@@ -160,11 +160,11 @@ test('daily routine checks preserve separate publication windows for a pending c
   }
   runPass();
   const workers = f.calls().filter(call => call.name === 'spawn');
-  assert.equal(workers.length, 2);
-  assert.ok(workers.some(call => call.command === 'caffeinate' && call.args.at(-1) === 'due'));
+  assert.equal(workers.length, 1);
+  assert.equal(workers.some(call => call.command === 'caffeinate'), false);
   assert.ok(workers.some(call => call.args.includes(path.join(f.dir, 'due')) && call.args.at(-1) === 'zsz'));
   runPass();
-  assert.equal(f.calls().filter(call => call.name === 'spawn').length, 2);
+  assert.equal(f.calls().filter(call => call.name === 'spawn').length, 1);
 });
 test('sales review keeps cents and excludes stale attribution and registration', t => {
   const f = fixture(t);

@@ -4,50 +4,42 @@ import { SITE } from './site.mjs';
 
 const firstLine = (t) => t.split('\n')[0].trim();
 
-// X：定时列表和个人主页里有没有这条
-export async function xExisting(text) {
-  const first = firstLine(text);
-  const scheduled = await withTab('https://x.com/compose/post/unsent/scheduled', async (id) => {
-    let t = '';
-    for (let i = 0; i < 10 && !t; i++) { await sleep(3000); t = await evaluate(id, `(document.querySelector('[role=dialog]')||{innerText:''}).innerText`); }
-    return { has: t.includes(first), when: (t.match(/Will send on[^\n]*/) || [''])[0] };
-  }, { wait: 2000 });
-  if (scheduled.has) return { state: 'scheduled', detail: scheduled.when };
-  const posted = await withTab('https://x.com/home', async (id) => {
-    const me = await evaluate(id, `(document.querySelector('a[data-testid=AppTabBar_Profile_Link]')||{}).href||''`);
-    if (!me) return null;
-    await evaluate(id, `(location.href=${JSON.stringify(me)},1)`); await sleep(8000);
-    return evaluate(id, `(()=>{const a=[...document.querySelectorAll('article')].find(a=>((a.querySelector('[data-testid=tweetText]')||{}).innerText||'').trim().startsWith(${JSON.stringify(first)}));if(!a)return null;const t=a.querySelector('time');return t&&t.parentElement.href})()`);
+// X 只接受本人主页首条或置顶卡片中的完整正文、作者和永久链接。
+export async function xExisting(text, handle, { freshAfter, needMedia = false } = {}) {
+  if (typeof text !== 'string' || !text || typeof handle !== 'string' || !/^@?[a-z0-9_]{1,15}$/i.test(handle)) throw new Error('X 正文或预期账号未配置');
+  const name = handle.replace(/^@/, '').toLowerCase();
+  const evidence = await withTab(`https://x.com/${name}`, id => evaluate(id, `(() => {
+    const handle = ${JSON.stringify(name)}, path = '/' + handle;
+    const root = document.querySelector('main [data-testid=primaryColumn]');
+    const appProfile = document.querySelector('[data-testid=AppTabBar_Profile_Link]');
+    const ownHeader = root?.querySelector('a[href="/settings/profile"]');
+    if (location.pathname.toLowerCase() !== path || appProfile?.pathname.toLowerCase() !== path || !ownHeader) return null;
+    const rows = [...root.querySelectorAll('[data-testid=cellInnerDiv]')].filter(cell => cell.querySelector(':scope article[data-testid=tweet]')).slice(0, 2);
+    if (!rows.length && !root.querySelector('[data-testid=empty_state_header_text]')) return null;
+    return rows.flatMap((cell, index) => {
+      const card = cell.querySelector('article[data-testid=tweet]');
+      const pinned = [...card.querySelectorAll('[data-testid=socialContext]')].some(n => /^(Pinned|置顶|已置頂)$/i.test(n.innerText.trim()));
+      if (index && !rows[0].querySelector('[data-testid=socialContext]')) return [];
+      const user = card.querySelector('[data-testid=User-Name]');
+      const time = user?.querySelector('time');
+      const link = time?.closest('a');
+      const actor = user?.querySelector('a[href="' + path + '"]');
+      const textNode = card.querySelector('[data-testid=tweetText]');
+      const status = link?.pathname.match(/^[/]([a-z0-9_]+)[/]status[/]([0-9]{15,22})$/i);
+      if (!actor || !status || status[1].toLowerCase() !== handle || !textNode) return [];
+      const media = !!card.querySelector('[data-testid=videoPlayer],[data-testid=tweetPhoto]');
+      return [{ id: status[2], url: 'https://x.com/' + handle + '/status/' + status[2], text: textNode.innerText, pinned, index, media }];
+    });
+  })()`));
+  if (!Array.isArray(evidence)) throw new Error('没有读到预期 X 账号本人主页');
+  const matches = evidence.filter(row => {
+    if (row.index && !evidence.some(other => other.index === 0 && other.pinned)) return false;
+    if (row.text !== text || needMedia && !row.media || !/^\d{15,22}$/.test(row.id)) return false;
+    const time = Number((BigInt(row.id) >> 22n) + 1288834974657n);
+    return !freshAfter || time >= freshAfter && time <= Date.now() + 30_000;
   });
-  return posted ? { state: 'published', detail: posted, url: posted } : null;
-}
-
-// X：视频处理完后核对文案和定时，点一次 Schedule，再去定时列表确认
-export async function xSubmit(tabId, text, scheduleIso) {
-  const BOX = `document.querySelector('[data-testid=tweetTextarea_0]')`, BTN = `document.querySelector('[data-testid=tweetButton]')`;
-  for (let i = 0; i < 180; i++) {   // 最多等 30 分钟（视频处理）
-    const s = await evaluate(tabId, `(()=>{const b=${BTN};return {box:!!${BOX},dlg:/compose\\/post/.test(location.href),ok:!!b&&b.getAttribute('aria-disabled')!=='true'&&!b.disabled}})()`).catch(() => null);
-    if (s && (!s.box || !s.dlg)) return { ok: false, reason: 'X 发帖框不见了（页面被关或跳走），要重建' };
-    if (s && s.ok) break;
-    if (i === 179) return { ok: false, reason: 'X 视频处理超过 30 分钟，按钮一直不可点' };
-    await sleep(10000);
-  }
-  const got = await evaluate(tabId, `${BOX}.innerText`);
-  if (got.replace(/\s+/g, '') !== text.replace(/\s+/g, '')) return { ok: false, reason: 'X 发帖框里的文案和 publish.json 不一致' };
-  if (scheduleIso) {
-    const d = new Date(scheduleIso), tz = { timeZone: 'Asia/Shanghai' };
-    const day = new Intl.DateTimeFormat('en-US', { ...tz, month: 'short', day: 'numeric', year: 'numeric' }).format(d);
-    const hm = new Intl.DateTimeFormat('en-US', { ...tz, hour: 'numeric', minute: '2-digit', hour12: true }).format(d);
-    const sched = await evaluate(tabId, `(document.body.innerText.match(/Will send on[^\\n]*/)||[''])[0]`);
-    if (!sched.includes(day) || !sched.includes(hm)) return { ok: false, reason: `X 定时不对：页面是「${sched || '没设'}」，应该是 ${day} ${hm}` };
-    const label = await evaluate(tabId, `${BTN}.innerText.trim()`);
-    if (label !== 'Schedule') return { ok: false, reason: `X 按钮是「${label}」不是 Schedule，没点` };
-  }
-  await evaluate(tabId, `${BTN}.click()`);
-  await sleep(6000);
-  const after = await xExisting(text);
-  if (after) return { ok: true, ...after };
-  return { ok: false, reason: 'X 点了提交，但定时列表和主页里都没找到这条，请人工看一眼（不要再点第二次）' };
+  if (matches.length > 1) throw new Error('X 首条及置顶出现多条相同正文');
+  return matches[0] || null;
 }
 
 // YouTube：Studio 列表里同标题的行

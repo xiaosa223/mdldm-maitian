@@ -19,9 +19,7 @@ import { join, relative, basename, dirname, sep } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { pathToFileURL } from 'node:url';
-import { pluginDir } from './plugin.mjs';
-// 字段规则来自麦田发布助手（默认是商店版，跟着插件自动更新）
-const { validate } = await import(pathToFileURL(join(pluginDir(), 'lib', 'bundle.js')).href);
+import { validateFields } from './validate.mjs';
 
 const args = process.argv.slice(2);
 const opt = (k) => { const i = args.indexOf(k); return i >= 0 ? args.splice(i, 2)[1] : null; };
@@ -76,9 +74,20 @@ const has = (k) => !!covers[k];
 const pick = (...ks) => ks.filter(has);
 
 const platforms = {};
+const domesticNotes = section => Object.fromEntries([['备注', 'note'], ['封面文案', 'coverText'], ['配图文案', 'imageText'], ['素材文案', 'materialText'], ['字幕文案', 'subtitleText']].flatMap(([key, name]) => {
+  const content = field(section, key);
+  return content ? [[name, content]] : [];
+}));
+const imageRefs = section => (field(section, '配图文件') || '').split('\n').map(line => line.trim()).filter(Boolean);
 let s;
-if ((s = sec('B站'))) platforms.bilibili = { covers: pick('4x3'), title: field(s, '标题'), desc: field(s, '简介'), tags: hashTags(field(s, '标签') || '') };
-if ((s = sec('小红书'))) { const b = splitTopics(field(s, '正文') || ''); platforms.xhs = { covers: pick('3x4'), title: field(s, '标题'), body: b.body, topics: b.topics }; }
+if ((s = sec('B站'))) platforms.bilibili = { covers: pick('4x3'), title: field(s, '标题'), desc: field(s, '简介'), tags: hashTags(field(s, '标签') || ''), ...domesticNotes(s) };
+if ((s = sec('小红书'))) {
+  const b = splitTopics(field(s, '正文') || '');
+  const images = imageRefs(s), mode = field(s, '模式'), customVideo = field(s, '视频文件');
+  platforms.xhs = { covers: pick('3x4'), title: field(s, '标题'), body: b.body, topics: b.topics,
+    ...(mode || images.length ? { mode: mode || 'images' } : {}),
+    ...(images.length ? { images } : {}), ...(customVideo ? { video: customVideo } : {}), ...domesticNotes(s) };
+}
 if ((s = sec('抖音'))) { const b = splitTopics(field(s, '正文') || ''); platforms.douyin = { covers: pick('4x3', '3x4'), title: field(s, '标题'), body: b.body, topics: b.topics }; }
 if ((s = sec('视频号'))) { const b = splitTopics(field(s, '描述') || ''); platforms.channels = { covers: pick('4x3', '3x4'), shortTitle: field(s, '短标题'), body: b.body, topics: b.topics }; }
 if ((s = sec('快手'))) { const b = splitTopics(field(s, '正文') || ''); platforms.kuaishou = { covers: pick('4x3', '3x4'), title: field(s, '标题'), body: b.body, topics: b.topics }; }
@@ -130,7 +139,7 @@ if (existsSync(target)) {
 }
 writeFileSync(target, JSON.stringify(out, null, 2) + '\n');
 
-const { errors, warnings } = validate(out, new Set(files));
+const { errors, warnings } = await validateFields(out, new Set(files), dir);
 // Instagram 网页上传单个文件最大 1GB（PolarisCreationConstants.MAX_FILE_SIZE）：成片太大要先转一版
 if (out.platforms.instagram && !out.platforms.instagram.video && video && statSync(join(dir, video)).size > 1e9) {
   warnings.push(`Instagram：成片 ${(statSync(join(dir, video)).size / 1e9).toFixed(2)}GB，超过网页上传 1GB 上限，先转一版放进工程目录（ffmpeg -i 成片.mp4 -r 30 -c:v h264_videotoolbox -b:v 5000k -c:a aac -b:a 128k -movflags +faststart 成片-ig.mp4），重新生成时会自动给 Instagram 用`);

@@ -25,15 +25,15 @@
 
 一个人做内容，要发六七个平台，每个平台的文案、封面、发布形式都不一样；发完还想知道哪期起来了、哪个平台涨粉、哪个平台真的带来了付费。麦田就是我自己每天在用的那套工作台：
 
-1. **发得出去**：一期视频分批填好 B站、抖音、小红书、视频号、YouTube、X、Instagram，提前排进「分发计划」，到点发布、自动取链接。快手是可选平台，在 `batches` 里写上 `kuaishou` 才启用。
+1. **发得出去**：一期视频可提前排进「分发计划」，分批填写并在发布后取链接。Android 小红书与 X 的实发由 owner 逐期、逐平台授权。快手是可选平台，在 `batches` 里写上 `kuaishou` 才启用。
 2. **看得清楚**：每期在每个平台的播放、互动，各平台粉丝，每天自动采、长期留存；手机上看大屏，飞书群推卡片。
 3. **算得出钱**：接上你自己的站点，看哪一期、哪个平台带来了注册和收入。
 
-> 跑在一台常开的 Mac 或 Windows 电脑上，用你自己登录好的浏览器操作各平台，**不存任何平台密码**。国内四家只填写不发布，最后一下由你自己点。
+> 跑在一台常开的 Mac 或 Windows 电脑上，使用已登录的专用浏览器或 Android 设备，麦田不存平台密码。B 站和桌面小红书由 owner 提交，Android 小红书须逐期授权。
 
 ## 看它跑一遍
 
-<p align="center"><img src="https://github.com/CzzzzzzJ/mdldm-maitian/releases/download/media/maitian-publish.gif" alt="一期视频的发布流程：Agent 写文案 → 进分发计划 → 插件分批填写各平台 → 国内平台你来点发布 → 到点回填链接" /></p>
+<p align="center"><img src="https://github.com/CzzzzzzJ/mdldm-maitian/releases/download/media/maitian-publish.gif" alt="Chrome 发布表单演示" /></p>
 <p align="center"><sub>一期视频从写文案到上线（47 秒，各平台发布页为示意，数据是作者第 4 期的真实文案和封面）· <a href="https://github.com/CzzzzzzJ/mdldm-maitian/releases/download/media/maitian-publish.mp4">高清 MP4</a></sub></p>
 
 <p align="center"><img src="docs/screenshots/board.jpg" alt="麦田大屏：最新一期轮播、粉丝、数据分析、各平台卡片（演示数据）" /></p>
@@ -53,7 +53,7 @@
 | 麦田发布助手 | Chrome 插件，各平台适配器：打开上传页、传视频和封面、填文案、设定时 | [Chrome 应用商店](https://chromewebstore.google.com/detail/eaaipbilkhibicihiollecmbpneikpnj)（装进麦田的专用 Chrome，自动更新） |
 | 麦田（本仓库） | 分发计划、调度、防重、等你点发布、取链接、采数据、网页大屏、飞书通知 | 本仓库 |
 
-链路：成片 → skill 写「发布素材.md」→ 生成 `publish.json` → `hub plan` 进分发计划 → `hub run` 分批填写 → 国内平台你点发布 → 到点取链接 → 每天采数据 → 大屏和飞书卡片。
+链路：成片 → skill 写「发布素材.md」→ 生成 `publish.json` → `hub plan` 进分发计划 → `hub run` 分批填写 → 按平台确认发布 → 取链接 → 每天采数据 → 大屏和飞书卡片。
 
 ## 安装
 
@@ -126,9 +126,11 @@ node src/hub.mjs doctor                 # 登录完检查各平台登录态和�
 
 ## 它做什么
 
-- **播种（发布）**：读 NAS 上的一期发布工程（成片、封面、各平台文案、定时），按批次在专用 Chrome 里填好各平台上传页。
-  - X、YouTube、Instagram、自有站点：回读文案和定时一致后自动提交，只点一次。
-  - B站、抖音、小红书、视频号：**填好就停**，等你自己点「发布 / 定时发布」，守护进程巡检时提醒，同一期的提醒至少间隔 20 分钟。启用了快手时同样只填写、由你点发布。
+- **播种（发布）**：读取 NAS 上的成片、封面、各平台文案和排期，按平台使用 Android 或专用 Chrome 预填。
+  - YouTube、Instagram、自有站点：沿用已有回读和提交。
+  - 小红书和 X 默认使用 Android。普通 `run`、排期、网页和守护进程只准备草稿或读取状态。owner 明确要求立即发本期小红书时，Codex 使用 `hub submit <期ID> xhs --authorize-xhs` 逐张复核并点一次「发布笔记」。X 使用独立的 `--authorize-x`。提交与 `--draft`、`--manual` 互斥，小红书在 `config.manual` 中时由 owner 人工提交。
+  - Android 小红书在点击前落盘防重标记。只有从本人主页核对新公开笔记的作者、精确文案、发布时间和永久链接，才记为已发布。首次检查已有 ADB 会话可运行 `MAITIAN_CONFIG=/absolute/path/config.json node src/android/preflight.mjs`。账号、素材和截图复核见 [Android 手机发布](skills/android-phone-publishing/SKILL.md)。
+  - B 站与 Chrome 小红书、抖音、视频号、快手填好后由 owner 提交。守护进程巡检提醒，同一期的提醒至少间隔 20 分钟。
   - 防重：库里已经到位的平台不再跑；同一期同时只有一个进程能上传（另一个 `hub run` / `hub submit` 会停下来）。X 定时列表、YouTube Studio、Instagram、Threads、站点后台已有同名的不再传。这些查重如果失败（网络、页面没读到、平台异常），该平台停在「待你点发布」并写明原因，不会当成没有重复继续上传；确认线上没有重复后，用 `hub run <目录> --force` 重跑。
 - **长势（流量和粉丝）**：每天上午采一次各期在各平台的播放和互动、各平台粉丝数；新一期头三天每 6 小时采一次。「账号作品」能单独查看 B站、抖音、小红书现有作品，不用登记发布工程。点「采集账号流量」或运行 `node src/hub.mjs metrics-accounts`；直连模式会自动启动专用 Chrome，首次需先登录。可在 `config.json` 中设置 `"accountTrafficAuto": true`，随每天的流量日报采集。失败时保留上次成功数据。
   - B站副号可在 `bilibiliAccounts` 配置（例如 `[{ "id": "second", "name": "副号" }]`）。副号需要 `direct` 模式并使用独立的调试端口和 Chrome 登录目录（默认按 ID 分配，亦可显式设置 `chromePort`、`chromeProfile`）。可填 `uid` 防止登错号；首次成功采集后也会校验历史归属。副号不参与发布。
@@ -147,7 +149,7 @@ node src/hub.mjs doctor                 # 登录完检查各平台登录态和�
 
 ## 各平台的坑（实战总结）
 
-- **国内四家由你自己点最终发布**。自动化只负责填写和核对，最后一下人点，降低风控风险。快手启用后也一样，只填写不发布。
+- **桌面国内平台由你自己提交**。Android 小红书在 owner 对本期明确授权、核对当前主账号、素材和纯净文案后，Codex 可提交一次。
 - **小红书只走最保守的路**：只读页面上已经渲染的内容、像人一样滚动和点击，不在页面里直接调它的接口，低频。
 - **同一条视频每个平台只上传一次**，反复重传最容易触发风控；中控的防重就是为这个。
 - **视频号的定时可能被改**：表单回读是对的，提交后平台记成别的时间（遇到过 +2 小时）。`sync` 会拿平台记录的定时和计划比对，不一致发 ⚠️ 卡片。
@@ -207,7 +209,7 @@ node src/hub.mjs daemon                     # 常驻（install-launchd.sh 装的
 | `plugin` | `store`（默认）：用专用 Chrome 里从应用商店装的麦田发布助手 |
 | `rootPath` / `nasUrl` | 发布工程根目录；NAS 掉线或被挂到「…-1」时守护进程会自己卸掉重挂 |
 | `batches` | 上传批次。一次传太多平台会互相抢带宽导致超时，建议国内两两一批。快手默认不启用，要发就加进批次（并放进 `manual`），例如 `["kuaishou"]` |
-| `auto` / `manual` | 自动提交 / 等你点发布的平台 |
+| `auto` / `manual` | 适用的桌面平台自动提交 / 显式人工提交。Android 小红书依赖逐期授权，列入 `manual` 时保留人工提交 |
 | `schedules.sales` / `schedules.daemon` | 小鹅通同步和守护巡检各自默认每 60 分钟运行。在「系统 → 自动调度」分别选择间隔分钟数或每日的北京时间，保存后生效；发布前登录检查与计划发现不受例行巡检时间限制 |
 | `keepAlive` | 容易掉登录的平台（视频号），定时刷一下保活 |
 | `disabled` | 停用的平台（如 `["instagram"]`）：不体检、不打开登录页、不发布、不采粉丝。网页「系统 → 平台」里也能开关 |
